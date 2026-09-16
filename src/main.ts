@@ -637,7 +637,7 @@ export default class SfcFlashcards extends Plugin {
         ? this.app.workspace.openPopoutLeaf({ size: { width: 1100, height: 800 } })
         : this.app.workspace.getLeaf(true));
     await leaf.setViewState({ type: VIEW_TYPE_AI_STUDIO, active: true });
-    this.app.workspace.revealLeaf(leaf);
+    void this.app.workspace.revealLeaf(leaf);
     // A selection stored while the view was already open would otherwise sit in
     // the pending field forever: `onOpen` only runs when the view is created.
     const view = leaf.view;
@@ -1679,7 +1679,7 @@ export default class SfcFlashcards extends Plugin {
       leaf = workspace.getRightLeaf(false);
       await leaf?.setViewState({ type: VIEW_TYPE_STUDY, active: true });
     }
-    if (leaf) workspace.revealLeaf(leaf);
+    if (leaf) void workspace.revealLeaf(leaf);
   }
 
   /** Jump the open study pane straight onto one card. */

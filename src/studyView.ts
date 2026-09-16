@@ -5108,7 +5108,7 @@ export class StudyView extends ItemView {
       .sort((a, b) => b.path.length - a.path.length);
     for (const folder of folders) {
       if (folder.children.length) continue;
-      await this.app.vault.delete(folder);
+      await this.app.fileManager.trashFile(folder);
       removed += 1;
     }
 
@@ -5190,7 +5190,7 @@ export class StudyView extends ItemView {
     for (const file of orphans) {
       const target = this.app.vault.getAbstractFileByPath(file.path);
       if (target instanceof TFile) {
-        await this.app.vault.delete(target);
+        await this.app.fileManager.trashFile(target);
         removed += 1;
       }
     }

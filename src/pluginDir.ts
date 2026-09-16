@@ -53,7 +53,7 @@ export function isAbsolutePath(value: string): boolean {
  * invented, and the caller reports that it could not write.
  */
 export function resolvePluginDir(input: PluginDirInput): string {
-  const configDir = (input.configDir || ".obsidian").replace(/[\\/]+$/, "");
+  const configDir = input.configDir.replace(/[\\/]+$/, "");
   const fallback = `${configDir}/plugins/${input.pluginId}`;
   const raw = input.manifestDir?.trim() ? input.manifestDir.trim() : fallback;
   if (isAbsolutePath(raw)) return raw.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -69,7 +69,7 @@ export function resolvePluginDir(input: PluginDirInput): string {
  * ran the old build is recognised on the first start after the fix.
  */
 export function legacyPluginDir(input: { configDir: string; pluginId: string; cwd: string }): string {
-  return joinPath(input.cwd, `${input.configDir || ".obsidian"}/plugins/${input.pluginId}`);
+  return joinPath(input.cwd, `${input.configDir.replace(/[\\/]+$/, "")}/plugins/${input.pluginId}`);
 }
 
 export interface MigrationMove {

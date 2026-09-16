@@ -324,9 +324,7 @@ export class FlashcardsSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("收件箱笔记")
       .setDesc(
-        "命令创建的卡片会追加到这篇笔记（库内相对路径），前提是没有指定来源笔记。" +
-          "它必须在 Obsidian 的索引范围内：放在 `.obsidian/` 下的笔记会被写入但永远扫不到，" +
-          "因为点开头的目录被排除在外。",
+        `命令创建的卡片会追加到这篇笔记（库内相对路径），前提是没有指定来源笔记。它必须在索引范围内：放在 \`${this.app.vault.configDir}/\` 下的笔记会被写入但永远扫不到，因为点开头的目录被排除在外。`,
       )
       .addText((text) =>
         text
@@ -341,7 +339,7 @@ export class FlashcardsSettingTab extends PluginSettingTab {
       .setName("卡片索引笔记")
       .setDesc(
         "导出／导入卡片索引用这篇笔记（库内相对路径）。" +
-          "卡片与复习进度存在插件目录里，而 `.obsidian/` 既不随 Git 也不随同步走 —— " +
+          `卡片与复习进度存在插件目录里，而 \`${this.app.vault.configDir}/\` 既不随 Git 也不随同步走  ` +
           "换设备前先执行一次「导出卡片索引到笔记」，到新设备上再「从笔记导入」。",
       )
       .addText((text) =>

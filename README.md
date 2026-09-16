@@ -52,3 +52,7 @@ npm run typecheck
 ## License
 
 MIT  2026 Helfas. See `LICENSE`. Third-party notices, including the FSRS reference projects, are in `THIRD-PARTY-NOTICES.md`.
+
+## Vault access, filesystem and clipboard
+
+FSRS Flashcards indexes your notes to find cards and their `^sfc-xxxx` markers, using Obsidian's vault API. Card sources stay in your notes and review state lives in the plugin folder inside your configuration directory. On desktop it uses Node's `fs` module only for atomic writes inside that plugin folder; it never reads or writes paths outside the vault. The system clipboard is touched only when you use a copy or paste action in the plugin's own interface. There is no telemetry and no network access unless you explicitly configure the AI Host companion plugin.
