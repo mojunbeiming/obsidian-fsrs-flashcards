@@ -1,0 +1,2204 @@
+/* sfc-flashcards styles.
+ *
+ * Colours come from Obsidian's own CSS variables, so the pane follows whatever
+ * theme is active instead of imposing a palette. The `--sfc-` prefix is shared
+ * by all three plugins so a user can theme them together, and each plugin still
+ * ships its own copy so none of them depends on another being installed.
+ *
+ * ONE RULE WORTH READING: the `[hidden]` override near the bottom. `.sfc-actions`
+ * sets `display: flex`, which outranks the browser's default rule for the
+ * `hidden` attribute, so the rating row would show before the answer is
+ * revealed. That is the single most damaging bug a study UI can have, because
+ * grading a card you have not read teaches the scheduler that you could not
+ * recall something you never saw.
+ *
+ * This file was rewritten in v0.2.2. It had accumulated ten selectors defined
+ * twice -- an older copy of the shared chrome sitting above the real sheet, with
+ * the later copy winning -- which is how a stylesheet stops being predictable,
+ * and "it looks unpolished" is mostly that. The rules below are the union, with
+ * one definition per selector, plus the tokens and motion at the top.
+ */
+
+/* ===== SFC SHARED DESIGN SYSTEM - START (identical in every sfc-* stylesheet) ===== */
+/* ===========================================================================
+   Design tokens
+
+   The only place this plugin decides a distance, a radius, a duration or a
+   surface. Every rule below and every rule in the plugin-specific half reads
+   these; a literal px in a rule is a bug this project has already paid for once.
+
+   They live on :root rather than on the pane, and that is a fix rather than a
+   tidy-up: they used to be declared on .sfc-study / .sfc-todo / .sfc-modal only,
+   and an Obsidian modal is appended to document.body, so a modal whose wrapper
+   class was not one of the three had var(--sfc-gap) resolve to nothing.
+   border-radius: var(--sfc-radius) then becomes an invalid declaration, the
+   browser drops it, and the modal renders with square corners and no
+   transitions -- with nothing in the log to say why.
+
+   The rules are extracted from four design systems, and each one is here
+   because the same conclusion appeared in more than one of them:
+
+     * Semantic colour only, never a raw value (shadcn's styling rules).
+       Obsidian supplies the palette, so the plugins follow the active theme.
+     * One accent colour, used at most once per view as an action (daisyUI's
+       colour rules: primary is for the most important element, and once).
+       Everything else is a surface or a muted tone.
+     * Elevation is a hairline plus a surface step, never a shadow (HeroUI's
+       dark theme drops shadows entirely, and Obsidian's themes are where a
+       shadow stops matching anyway).
+     * Radius comes in two named sizes plus a pill (shadcn's single --radius
+       with derived steps, HeroUI's --radius / --field-radius pair). Controls
+       are --sfc-radius, cards are --sfc-radius-lg: 8px is a step on the 4px
+       grid, where a 1.5x scale would land on 9px and read as a third system.
+     * Type comes in three sizes and no more (lieflat-charts' FONT token block,
+       and its rule that a label which does not fit is hidden or given a hover
+       rather than shrunk). Anything below --font-ui-smaller is 10px or less,
+       which CJK text cannot carry.
+   =========================================================================== */
+
+:root {
+  /* Spacing. A 4px grid: 4, 8, 12, 16. Only these two appear in a gap. */
+  --sfc-gap: 12px;
+  --sfc-gap-sm: 6px;
+
+  /* Radius. Control / card / pill, and nothing in between. */
+  --sfc-radius: 6px;
+  --sfc-radius-lg: 8px;
+  --sfc-radius-pill: 999px;
+
+  /* Durations. A study pane is used for hours: anything above ~220ms stops
+     reading as responsiveness and starts reading as lag, so --sfc-slow is
+     reserved for the one moment the user is not waiting on anything (a theme
+     swap). --sfc-quick is the hover tier. */
+  --sfc-quick: 90ms;
+  --sfc-fast: 120ms;
+  --sfc-base: 180ms;
+  --sfc-slow: 320ms;
+
+  /* Three curves, and three only. --sfc-ease is the general one; --sfc-ease-out
+     is for anything that enters or moves (fast in, slow stop; lieflat's
+     quarticOut without the overshoot); --sfc-ease-in-out is for a surface that
+     changes colour, so neither end snaps. */
+  --sfc-ease: cubic-bezier(0.2, 0, 0.2, 1);
+  --sfc-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --sfc-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* Surfaces and the one hairline. Named after the role, like daisyUI's
+     base-100/200/300, so a rule says what it is rather than where it sits. */
+  --sfc-surface-panel: var(--background-primary-alt);
+  --sfc-surface-card: var(--background-primary);
+  --sfc-hairline: 1px solid var(--background-modifier-border);
+
+  /* One accent, and everything else is a step of it. --sfc-heat-5 is the accent
+     itself and 1-4 are descending mixes toward the panel: that is a density
+     ladder, not five colours (lieflat's mono ladder, whose rule is that
+     lightness IS the data). color-mix() against transparent is used rather than
+     an rgb variable, so a theme that only defines --interactive-accent still
+     gets a working heat map.
+
+     Each pair is a fallback then the real value. A runtime without color-mix()
+     drops the second declaration and keeps the first, so the grid degrades to
+     "a cell with no data" shapes rather than to an invalid declaration the
+     browser throws away -- which is what the old rgba-with-an-rgb-token
+     spelling did, and why every one of these washes has been invisible. */
+  --sfc-heat-1: var(--background-modifier-border);
+  --sfc-heat-2: var(--background-modifier-border);
+  --sfc-heat-3: var(--background-modifier-border);
+  --sfc-heat-4: var(--interactive-accent);
+  --sfc-heat-1: color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+  --sfc-heat-2: color-mix(in srgb, var(--interactive-accent) 36%, transparent);
+  --sfc-heat-3: color-mix(in srgb, var(--interactive-accent) 58%, transparent);
+  --sfc-heat-4: color-mix(in srgb, var(--interactive-accent) 78%, transparent);
+  --sfc-heat-5: var(--interactive-accent);
+
+  /* Chart height. A custom property so a container query can change it without
+     a second rule for the bar, the fill and the label. */
+  --sfc-chart-height: 64px;
+
+  /* The tinted status washes: the theme's own red/green/accent at 12%, so they
+     follow a theme change instead of matching only the theme they were picked
+     against. Fallback first, for the same reason as the heat ladder. */
+  --sfc-tint-red: transparent;
+  --sfc-tint-green: transparent;
+  --sfc-tint-accent: transparent;
+  --sfc-tint-red: color-mix(in srgb, var(--color-red) 12%, transparent);
+  --sfc-tint-green: color-mix(in srgb, var(--color-green) 12%, transparent);
+  --sfc-tint-accent: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
+}
+
+/* ===========================================================================
+   Motion
+
+   THE OBJECT OF THIS BLOCK IS COMPOSITING, NOT DECORATION. Only opacity,
+   transform and colours are ever transitioned. width, height, padding, margin,
+   gap and grid-template-* are deliberately absent: each one relayouts on every
+   frame, and a pane whose root is the scroll container with a sticky header
+   turns a transitioning height into a header that slides under the pointer.
+
+   Everything animated lives inside a no-preference query, so a user who asked
+   the OS for reduced motion gets a still interface rather than a faster one.
+   That is the only correct reading of the preference, and it means these rules
+   need no reduce counterpart: they simply never apply.
+   =========================================================================== */
+
+/* The one entry animation. Every surface that appears (a page, a revealed
+   answer, a row) uses this keyframe, so the app has a single idea of what
+   "appearing" looks like. 4px, not 12: at this size the eye reads it as
+   settling rather than as a slide. */
+@keyframes sfc-enter-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* A list can ask to arrive in sequence. The delay is a *delay*, never a second
+     animation, so nothing can stack with the entry rule above -- and it stops
+     growing at the sixth child, so a fifty-row list never leaves its bottom half
+     waiting. A list opts in by putting sfc-stagger on its container.
+
+     This is here rather than in a plugin sheet because both a library of cards and
+     a list of tasks want it; the cell size of a grid is plugin-specific, a stagger
+     is not. */
+  .sfc-stagger > * { animation: sfc-enter-in var(--sfc-base) var(--sfc-ease-out) both; }
+  .sfc-stagger > :nth-child(1) { animation-delay: 0ms; }
+  .sfc-stagger > :nth-child(2) { animation-delay: 24ms; }
+  .sfc-stagger > :nth-child(3) { animation-delay: 48ms; }
+  .sfc-stagger > :nth-child(4) { animation-delay: 72ms; }
+  .sfc-stagger > :nth-child(5) { animation-delay: 96ms; }
+  .sfc-stagger > :nth-child(6) { animation-delay: 120ms; }
+
+  /* The hover/active tier. Colour only, at --sfc-quick: a 180ms colour change
+     reads as lag once the pointer is already moving. */
+  .sfc-btn,
+  .sfc-icon,
+  .sfc-tab,
+  .sfc-chip,
+  .sfc-badge,
+  .sfc-seg > .sfc-btn {
+    transition:
+      background-color var(--sfc-quick) var(--sfc-ease),
+      border-color var(--sfc-quick) var(--sfc-ease),
+      color var(--sfc-quick) var(--sfc-ease);
+  }
+  /* A press has to be felt, not just counted. */
+  .sfc-btn:active { transform: translateY(1px); }
+
+  /* A progress fill grows by scaleX, not by width. Width is a layout property,
+     and this bar sits inside a grid column that must not be re-measured for an
+     animation. All three surfaces that use .sfc-progress anchor their track at
+     the left, so one transform-origin serves all of them. */
+  .sfc-progress-fill {
+    transform-origin: left center;
+    transition: transform var(--sfc-base) var(--sfc-ease-out);
+  }
+
+  /* A heat cell is data, so it may fade between levels; it must not move. */
+  .sfc-heat-cell { transition: background-color var(--sfc-base) var(--sfc-ease); }
+
+  /* The reveal is the one moment in the study loop worth animating: it is what
+     the user is waiting for. */
+  .sfc-enter { animation: sfc-enter-in var(--sfc-base) var(--sfc-ease-out) both; }
+
+  /* A theme change is the one moment where every surface is meant to move at
+     once. sfc-theming is added for --sfc-slow and removed again by the host
+     plugin, so this is not a permanent transition tax on every repaint. */
+  body.sfc-theming,
+  body.sfc-theming .sfc-btn,
+  body.sfc-theming .sfc-chip,
+  body.sfc-theming .sfc-badge,
+  body.sfc-theming .sfc-panel,
+  body.sfc-theming .sfc-stat-card {
+    transition:
+      background-color var(--sfc-slow) var(--sfc-ease-in-out),
+      border-color var(--sfc-slow) var(--sfc-ease-in-out),
+      color var(--sfc-slow) var(--sfc-ease-in-out);
+  }
+}
+
+/* ===========================================================================
+   Focus
+
+   One rule for every control in the family. :focus-visible and not :focus, so a
+   mouse click on a checkbox does not leave a ring behind it. An outline is used
+   rather than a box-shadow because several of these controls already spend their
+   box-shadow on their own state (a habit cell that is today, a row that is the
+   keyboard cursor), and a focus ring that overwrote that would hide information
+   exactly when the user is driving the UI from the keyboard.
+
+   No transition: focus is not a hover. A ring that fades in is a ring the
+   keyboard user has already tabbed past.
+   =========================================================================== */
+
+.sfc-btn:focus-visible,
+.sfc-icon:focus-visible,
+.sfc-tab:focus-visible,
+.sfc-chip:focus-visible,
+.sfc-badge:focus-visible,
+.sfc-check:focus-visible,
+.sfc-panel-toggle:focus-visible,
+.sfc-tree-toggle:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+
+/* ===========================================================================
+   Shared chrome
+
+   Every plugin ships its OWN COPY of this block, and that duplication is
+   deliberate rather than lazy.
+
+   These class names are used by more than one plugin -- sfc-flashcards' pane
+   uses the button and empty-state styles, sfc-todo's pane uses the button, chip
+   and panel styles, and all the code blocks use the stat styles. Linking one
+   stylesheet from another would make a plugin depend on a sibling being
+   *installed* for its own UI to render, which breaks the one rule this whole
+   project is built on: every plugin works alone.
+
+   The copy is kept honest mechanically, not by discipline:
+   tools/check-ui-parity.mjs extracts this block out of every shipped stylesheet
+   and fails unless the copies are byte-identical. Both sheets land in the same
+   Obsidian cascade, so a difference here is not "a slightly different look" --
+   it is "whichever plugin loaded first decides the look". That is how
+   .sfc-stat-grid came to be minmax(120px) in one sheet and minmax(110px) in the
+   other, and how .sfc-icon ended up 4px in one and 3px in the other.
+   =========================================================================== */
+
+.sfc-muted { color: var(--text-muted); }
+.sfc-small { font-size: var(--font-ui-smaller); }
+.sfc-tag {
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+}
+
+/* An action row: a dialog's buttons, a toolbar, a row of tools. The divider is
+   what separates "the fields" from "the decision", and :has() is how one class
+   can be a plain button row everywhere else. This is also where a dialog bar
+   lives now: it used to be a second .sfc-bar, which silently overrode the first
+   one, so the dialog's spacing came from a rule about progress tracks. */
+.sfc-actions {
+  display: flex;
+  gap: var(--sfc-gap-sm);
+  flex-wrap: wrap;
+  align-items: center;
+}
+.sfc-actions:has(> .sfc-btn) {
+  margin-top: 2px;
+  padding-top: var(--sfc-gap-sm);
+  border-top: var(--sfc-hairline);
+}
+/* A lone action fills its row. This is a *position* rule, not a button variant:
+   .sfc-primary used to carry flex: 1 itself, which stretched all of its uses --
+   including the ones sitting between two other buttons -- to the full width of
+   their row. */
+.sfc-actions > :only-child { flex: 1 1 auto; }
+
+.sfc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  padding: 6px 12px;
+  border: var(--sfc-hairline);
+  border-radius: var(--sfc-radius);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  line-height: 1.3;
+  /* Buttons are the one control that must never be squeezed: a progress button
+     crushed to 30px is a button nobody can read. They wrap instead. */
+  max-width: 100%;
+}
+.sfc-btn:hover {
+  background: var(--background-modifier-hover);
+  border-color: var(--background-modifier-border-hover);
+}
+.sfc-btn:disabled { opacity: 0.45; cursor: default; }
+.sfc-btn.sfc-small { padding: 3px 9px; font-size: var(--font-ui-smaller); }
+.sfc-btn kbd {
+  font-size: var(--font-ui-smaller);
+  opacity: 0.55;
+}
+/* The primary action. COLOUR ONLY -- see .sfc-actions > :only-child above for
+   the one thing allowed to make a button wide. At most one of these is visible
+   per view, which is what makes it read as "the thing to do" rather than as
+   decoration. */
+.sfc-primary {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+.sfc-primary:hover {
+  background: var(--interactive-accent-hover);
+  border-color: var(--interactive-accent-hover);
+}
+
+.sfc-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  background: transparent;
+  border: none;
+  border-radius: var(--sfc-radius);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sfc-icon:hover { color: var(--text-normal); }
+/* An icon inside a flex container collapses to nothing: an SVG's default sizing
+   is 100% of an auto-width box. setIcon writes a bare <svg>, so the size has to
+   be asserted here or the button renders empty -- an invisible control. */
+.sfc-icon svg { width: 1em; height: 1em; }
+
+/* A key cap. Sits inside a button as the keyboard shortcut for it, so it is the
+   one element in the family whose type must be monospaced: a proportional digit
+   beside a proportional letter makes a shortcut look like prose. */
+.sfc-kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--background-modifier-border);
+  border-bottom-width: 2px;
+  border-radius: var(--sfc-radius);
+  background: var(--background-secondary);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.4;
+}
+
+/* A chip and a badge are the same object at two weights: a chip is a fact you
+   may click, a badge is a fact you may not. Both are pills at
+   --font-ui-smaller; 10px was the alternative and CJK cannot carry it (lieflat's
+   minimum-size rule: hide it or give it a hover, do not shrink it).
+   Their *colour* is not shared, and deliberately so: sfc-flashcards tints a chip
+   to mean a card's novelty while sfc-todo outlines one to mean a task's default
+   date, and a single definition would have to pick one meaning for both. What is
+   shared is the geometry, so the two panes still read as one family. */
+.sfc-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--sfc-radius-pill);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  max-width: 100%;
+}
+.sfc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: var(--sfc-radius-pill);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* The segmented selector: question kind, prompt source, true/false, grading
+   mode, a calendar's range.
+
+   Selection is signalled by three things at once -- accent background, accent
+   border and weight -- so a theme that overrides any one of them still leaves
+   the other two. aria-pressed is set alongside the class, so assistive tech and
+   theme authors do not have to depend on the class name at all. The descendant
+   selector rather than the single class is part of the fix, not a style
+   preference: it outranks the host's own button rules. */
+.sfc-seg { display: flex; flex-wrap: wrap; gap: 4px; }
+.sfc-seg > .sfc-btn { flex: 0 1 auto; }
+.sfc-seg > .sfc-btn.is-active,
+.sfc-seg > .sfc-btn[aria-pressed="true"] {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-weight: 600;
+}
+.sfc-seg > .sfc-btn.is-active:hover,
+.sfc-seg > .sfc-btn[aria-pressed="true"]:hover {
+  background: var(--interactive-accent-hover);
+  border-color: var(--interactive-accent-hover);
+  color: var(--text-on-accent);
+}
+/* A hover on the *unselected* half is a plain surface change: the accent is
+   reserved for what is actually selected. */
+.sfc-seg > .sfc-btn:not(.is-active):not([aria-pressed="true"]):hover {
+  background: var(--background-modifier-hover);
+}
+/* A deprecated alias for the selected button. Kept so a theme or a stored
+   aria-pressed-less name still has a hook, but it is defined once, here, and it
+   uses the same three signals as .is-active above. */
+.sfc-kind-active {
+  background: var(--background-modifier-border);
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.sfc-empty {
+  margin-top: 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  color: var(--text-muted);
+}
+.sfc-empty h4 {
+  margin: 0;
+  font-size: var(--font-ui-medium);
+  color: var(--text-normal);
+}
+.sfc-empty .sfc-actions { justify-content: center; }
+
+.sfc-divider {
+  border: none;
+  border-top: var(--sfc-hairline);
+  margin: 2px 0;
+}
+
+.sfc-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sfc-gap-sm);
+  min-width: 0;
+}
+
+.sfc-list { display: flex; flex-direction: column; gap: 2px; }
+
+/* ===========================================================================
+   Panels and statistic cards
+
+   The pane is a column of panels at every width; a wider pane only gets more
+   columns of the same panel. Nothing here hides content inside a panel.
+   =========================================================================== */
+
+.sfc-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--sfc-surface-panel);
+  border: var(--sfc-hairline);
+  border-radius: var(--sfc-radius);
+  overflow: hidden;
+}
+.sfc-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-bottom: var(--sfc-hairline);
+}
+.sfc-panel-title {
+  font-weight: 600;
+  font-size: var(--font-ui-small);
+  min-width: 0;
+}
+.sfc-panel-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sfc-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  min-width: 0;
+}
+/* Collapsible panel sections: a short pane should be able to hide the blocks the
+   user is not reading right now instead of forcing a long scroll. */
+.sfc-panel-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--sfc-radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sfc-panel-toggle:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.sfc-panel-body.sfc-collapsed { display: none; }
+
+.sfc-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+.sfc-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: var(--sfc-hairline);
+  border-radius: var(--sfc-radius-lg);
+  background: var(--sfc-surface-card);
+  min-width: 0;
+}
+/* The number is the content and the label explains it, so the number is the only
+   thing in the card that is not muted. tabular-nums keeps a column of counts
+   from shivering as the digits change width. */
+.sfc-stat-card-value {
+  font-size: var(--font-ui-large);
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.sfc-stat-card-label { color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.sfc-stat-card-hint { color: var(--text-faint); font-size: var(--font-ui-smaller); }
+
+/* ===========================================================================
+   A horizontal measure: .sfc-bar is the track, .sfc-bar-fill is the value
+
+   One component, because "a horizontal measure with something written beside it"
+   is what all of its surfaces are: a goal's progress in a row's meta line, a
+   streak, and a day's column in the trend chart (where the measure is a height).
+   The dimensions come from the context; the semantics do not.
+
+   This block used to be defined *after* a different .sfc-bar -- a dialog action
+   row -- which silently overrode it. A duplicate selector does not warn, it just
+   wins. The dialog row is .sfc-actions:has(> .sfc-btn) now.
+   =========================================================================== */
+
+.sfc-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.sfc-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--interactive-accent);
+}
+.sfc-bar-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* A progress track. Also the shared parent of .sfc-bar-fill in the study pane
+   and the wrong-answer row, where the fill is sized by an inline custom
+   property. overflow: hidden is what turns the fill's right edge into the
+   track's right edge instead of a stub sticking out of it. */
+.sfc-progress {
+  position: relative;
+  flex: 1 1 100%;
+  min-width: 0;
+  height: 5px;
+  background: var(--background-modifier-border);
+  border-radius: var(--sfc-radius-pill);
+  overflow: hidden;
+}
+.sfc-progress-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--interactive-accent);
+}
+.sfc-progress-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ===========================================================================
+   A heat grid: one cell per day, five levels of one accent
+
+   The cell size is deliberately not a token here: a habit grid and a
+   contribution grid want different cells, that is the only thing they disagree
+   about, and it comes from the plugin sheet.
+   =========================================================================== */
+
+.sfc-heatmap-scroll { overflow-x: auto; padding-bottom: 2px; }
+.sfc-heatmap { display: flex; gap: 3px; width: max-content; }
+.sfc-heat-week { display: flex; flex-direction: column; gap: 3px; }
+.sfc-heat-cell {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--sfc-radius);
+  background: var(--background-modifier-border);
+  cursor: pointer;
+}
+.sfc-heat-pad,
+.sfc-heat-future { background: transparent; cursor: default; }
+.sfc-heat-level-0 { background: var(--background-modifier-border); }
+.sfc-heat-level-1 { background: var(--sfc-heat-1); }
+.sfc-heat-level-2 { background: var(--sfc-heat-2); }
+.sfc-heat-level-3 { background: var(--sfc-heat-3); }
+.sfc-heat-level-4 { background: var(--sfc-heat-5); }
+.sfc-heat-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--text-muted);
+}
+.sfc-heat-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+}
+
+/* ===========================================================================
+   A bar chart: one column per bucket, height by custom property
+
+   The bar has no transition. A chart that animates its bars is a chart that
+   relayouts on every frame of the animation, and a dashboard is exactly where
+   the user is most likely to be scrolling while it renders.
+   =========================================================================== */
+
+.sfc-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: var(--sfc-chart-height);
+  padding-top: 4px;
+}
+.sfc-chart-bar {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  min-width: 0;
+  height: 100%;
+}
+.sfc-chart-fill {
+  width: 100%;
+  min-height: 2px;
+  height: var(--sfc-chart-height-value, 0%);
+  border-radius: var(--sfc-radius) var(--sfc-radius) 0 0;
+  background: var(--interactive-accent);
+}
+.sfc-chart-label {
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+}
+
+/* ===========================================================================
+   The dashboard grid
+
+   One column by default; the wide query only adds columns. align-items: start is
+   not cosmetic: without it the second column's panel stretches to the height of
+   the first, and a two-panel dashboard ends up with one panel of empty space.
+   =========================================================================== */
+
+.sfc-home-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  align-items: start;
+}
+
+/* ===========================================================================
+   AI panels
+
+   Shared because both plugins draw one: sfc-flashcards reads cards out of an
+   image and sfc-todo reads tasks out of a sentence. They are the only places in
+   either plugin that wait on something slow, so the states below are about
+   saying what is happening rather than about decoration.
+
+   `--sfc-tint-accent` for the drop target: one accent, used once, marking the
+   thing to do. The dashed border rather than a shadow because a shadow in a
+   themed pane is the surface that most often matches the wrong theme.
+   =========================================================================== */
+
+.sfc-ai-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sfc-gap-sm);
+  min-width: 0;
+}
+.sfc-ai-drop {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sfc-gap-sm);
+  padding: 14px;
+  border: 1px dashed var(--background-modifier-border);
+  border-radius: var(--sfc-radius-lg);
+  background: var(--background-secondary);
+  text-align: center;
+}
+.sfc-ai-drop-active {
+  border-color: var(--interactive-accent);
+  border-style: solid;
+  background: var(--sfc-tint-accent);
+}
+.sfc-ai-drop-title { color: var(--text-normal); font-size: var(--font-ui-small); }
+.sfc-ai-thumbs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: var(--sfc-gap-sm);
+  min-width: 0;
+}
+.sfc-ai-thumb {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: center;
+  min-width: 0;
+}
+.sfc-ai-thumb-img {
+  width: 100%;
+  max-height: 72px;
+  object-fit: cover;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+}
+.sfc-ai-kinds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+}
+/* The source picker: text, selection, or pictures. A segmented row rather than
+   a dropdown because switching is cheap and the current source has to stay
+   visible while the form is read. */
+.sfc-ai-source { flex-wrap: wrap; }
+.sfc-ai-text {
+  width: 100%;
+  min-height: 96px;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-text);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  resize: vertical;
+}
+.sfc-ai-text:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 1px; }
+/* The verdict, shown above the form it filled: accent-tinted rather than warning
+   coloured, because it is information the user asked for, not a problem. */
+.sfc-ai-recognized {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--interactive-accent);
+  border-radius: var(--sfc-radius);
+  background: var(--sfc-tint-accent);
+}.sfc-ai-kind-picker { flex-wrap: wrap; }
+.sfc-ai-problem {
+  padding: 8px 10px;
+  border-left: 3px solid var(--color-orange);
+  border-radius: var(--sfc-radius);
+  background: var(--sfc-tint-accent);
+  color: var(--text-normal);
+}
+.sfc-ai-preview,
+.sfc-plan {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sfc-gap-sm);
+  min-width: 0;
+}
+.sfc-ai-row,
+.sfc-plan-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--sfc-gap-sm);
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+}
+.sfc-ai-row-info { flex: 1 1 220px; min-width: 0; }
+.sfc-ai-row-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.sfc-ai-row-tools { display: flex; gap: 4px; flex: 0 0 auto; }
+/* The connectivity line. Colour is not the only signal -- the text says
+   "已连通" or "未连通" -- because a status indicator that differs only in hue is
+   unreadable for the ~8% of readers who cannot separate these two. */
+.sfc-ai-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  min-width: 0;
+}
+.sfc-ai-status-ok { color: var(--color-green); }
+.sfc-ai-status-bad { color: var(--color-red); }
+.sfc-ai-test-ok .sfc-muted,
+.sfc-ai-test-ok.sfc-muted { color: var(--color-green); }
+.sfc-ai-test-failed .sfc-muted,
+.sfc-ai-test-failed.sfc-muted { color: var(--color-red); }
+.sfc-plan-when { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.sfc-plan-details { flex: 1 1 260px; min-width: 0; }
+.sfc-plan-why { flex: 1 1 100%; min-width: 0; }
+/* The settings section's "advanced" fold. A native `<details>` rather than a
+   toggle bound to state: where the user is looking is not a setting, and an
+   expanded section that collapsed itself on every redraw would be one. */
+.sfc-ai-advanced {
+  margin: var(--sfc-gap-sm) 0 var(--sfc-gap) 0;
+  padding: var(--sfc-gap-sm) var(--sfc-gap);
+  border: var(--sfc-hairline);
+  border-radius: var(--sfc-radius);
+  background: var(--background-secondary);
+}
+.sfc-ai-advanced > summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  list-style: revert;
+}
+.sfc-ai-advanced > summary:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
+.sfc-ai-advanced-body { padding-top: var(--sfc-gap-sm); }
+/* The key field, marked so its length is not the only sign of what it holds. */
+.sfc-ai-key { font-family: var(--font-monospace); }
+/* A live microphone has to be obvious: the button is the only sign it is on, and
+   a silent recorder is indistinguishable from one listening without being asked. */
+.sfc-recording {
+  background: var(--background-modifier-error);
+  border-color: var(--background-modifier-error);
+  color: var(--text-on-accent);
+}
+/* The shared modal chrome. Prompts, confirmations and choosers all render
+   through `sdk/src/uiDialogs.ts`, so the rules belong to every plugin rather
+   than to whoever wrote the dialog first -- and they land in one cascade. */
+.sfc-modal-message {
+  margin: 0 0 var(--sfc-gap) 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.sfc-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sfc-gap-sm);
+  margin-top: var(--sfc-gap);
+}
+.sfc-modal-choices { display: flex; flex-direction: column; gap: var(--sfc-gap-sm); }
+.sfc-modal-choices > .sfc-btn { justify-content: flex-start; width: 100%; text-align: left; }
+.sfc-modal-choice-index { color: var(--text-faint); font-family: var(--font-monospace); }
+/* ===== SFC SHARED DESIGN SYSTEM - END ===== */
+
+
+/* The page body under the tab bar. Its own container so the entry animation can
+   be applied to the page alone -- animating the pane root would move the tab bar
+   too, which reads as the tabs jumping on every switch. */
+.sfc-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sfc-gap);
+  flex: 0 0 auto;
+  min-height: 0;
+  /* One scroll container, not two: the pane root scrolls, the page grows. */
+  overflow: visible;
+  /* Component-level container: blocks inside the page can query the page's
+     own width, which is what makes a narrow split pane behave differently from
+     a standalone tab without any window-size guessing. */
+  container-type: inline-size;
+  container-name: sfc-page;
+}
+
+
+/* ===========================================================================
+   Motion, continued
+
+   What is left of this plugin's own animation after the family contract above
+   took the rest. All three are things the shared block cannot know about: a
+   staggered list, the study reveal, and the one looping indicator.
+
+   The entry animation, the hover tier and the progress fill are declared once,
+   in the shared block. That block animates a progress fill by `transform`, where
+   this file used to animate `width` -- a layout property, in the one pane whose
+   root is the scroll container with a sticky header.
+   =========================================================================== */
+
+@keyframes sfc-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* The staggered list entry is in the shared block: both panes want it, so a list
+     opts in with `sfc-stagger` on its container and carries no rule of its own. */
+
+  /* The reveal is the one moment in the study loop worth animating: it is what the
+     user is waiting for. */
+  .sfc-answer,
+  .sfc-rating,
+  .sfc-verdict { animation: sfc-enter-in var(--sfc-base) var(--sfc-ease-out) both; }
+
+  /* A recording is in progress: the only looping animation in the family, so it
+     keeps its own keyframe. Nothing else may loop. */
+  .sfc-recording { animation: sfc-pulse 1.4s ease-in-out infinite; }
+}
+
+/* Nothing to switch off: every animation this file declares is inside the
+   no-preference query above, so it simply never applies under `reduce`. The two
+   `reduce` blocks that used to sit here reset animations that query already
+   gated, and one of them reset `.sfc-row`, which never had an animation. */
+
+/* See the note at the top of this file: `display: flex` outranks the browser's
+   own rule for the `hidden` attribute, and the rating row must stay hidden
+   until the answer has been read.
+
+   Two selectors rather than `!important`: `[hidden]` is repeated so this rule
+   outranks the two shapes that set a `display` on a child of `.sfc-study` --
+   `.sfc-actions` itself and its `:has(> .sfc-btn)` divider refinement -- and no
+   placement of the class selector can tie with it. Nothing in this file is an
+   ID selector, so the repeat is a guaranteed win rather than a race. */
+.sfc-study .sfc-actions[hidden],
+.sfc-study [hidden][hidden] {
+  display: none;
+}
+
+/* ===========================================================================
+   Code block renderers (`sfc-todos` in sfc-todo, `sfc-review` here)
+
+   A code block lives inside a note, so it is deliberately quieter than a pane:
+   a block that looks like a panel competes with the note it sits in.
+   =========================================================================== */
+
+.sfc-todo-block,
+.sfc-review-block,
+.sfc-checkin-block {
+  border: none;
+  padding: 4px 0;
+}
+.sfc-block-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.sfc-heat-title { font-weight: 600; font-size: var(--font-ui-smaller); }
+.sfc-block-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.sfc-block-stats {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.sfc-block-stat { display: flex; flex-direction: column; }
+.sfc-block-stat-value {
+  font-size: var(--font-ui-large);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.sfc-block-stat-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+/* ===========================================================================
+   The pane: header, tabs, progress
+   =========================================================================== */
+
+.sfc-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.sfc-header-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  /* Narrow-first: the title block takes its own line; the wide query below
+     puts it back beside the progress bar. */
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.sfc-header h4 {
+  margin: 0;
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.sfc-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  margin-left: auto;
+}
+
+/* `.sfc-progress-label` and the progress track are in the shared block; this pane
+   only lays them out. The header is a wrapping flex row, so the title block takes
+   its own line on a narrow pane and the wide query below puts it back beside the
+   bar. */
+
+/* The tab bar: an underline on the active tab rather than only a colour change,
+   because at a glance "which of four panes am I in" should not require reading. */
+.sfc-tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  /* Five tabs will not fit a 260px split pane; scroll them rather than letting
+     the labels stack one character per line. */
+  overflow-x: auto;
+  flex-wrap: nowrap;
+  scrollbar-width: thin;
+}
+.sfc-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  white-space: nowrap;
+  padding: 7px 12px 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  box-shadow: none;
+}
+.sfc-tab:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
+.sfc-tab-active, .sfc-tab.is-active { color: var(--text-normal); font-weight: 600; }
+.sfc-tab-active::after, .sfc-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--interactive-accent);
+}
+.sfc-tab-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.sfc-tab-active .sfc-tab-count, .sfc-tab.is-active .sfc-tab-count {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+/* ===========================================================================
+   Facts about a card: chips, badges, meta
+
+   The chip and badge geometry is shared (see the block above); their *colour* is
+   not, and these four are the whole reason. A card's novelty is the one fact this
+   pane tints, and the tint is the only signal it has -- so the words are there too,
+   in the badge's own text, for a reader who cannot see the difference between blue
+   and green.
+   =========================================================================== */
+
+.sfc-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--font-ui-smaller);
+}
+.sfc-new { color: var(--color-blue); }
+.sfc-learning { color: var(--color-orange); }
+.sfc-relearning { color: var(--color-orange); }
+.sfc-review { color: var(--color-green); }
+.sfc-warn { color: var(--color-red); }
+.sfc-kind { color: var(--text-muted); }
+
+/* ===========================================================================
+   The card being reviewed
+   =========================================================================== */
+
+.sfc-question,
+.sfc-answer {
+  font-size: var(--font-ui-medium);
+  line-height: 1.75;
+  word-break: break-word;
+}
+.sfc-question img,
+.sfc-answer img { max-width: 100%; border-radius: var(--sfc-radius); }
+.sfc-question .sfc-field-preview,
+.sfc-answer .sfc-field-preview { border: none; background: transparent; padding: 0; }
+.sfc-stats {
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.sfc-pre {
+  white-space: pre-wrap;
+  font-size: var(--font-ui-smaller);
+}
+.sfc-extra,
+.sfc-explanation {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  border-left: 2px solid var(--background-modifier-border);
+  padding-left: 10px;
+}
+
+/* Depth is a custom property set by the renderer and clamped here as a second
+   line of defence: six levels of indentation is 104px, and an eighth-level deck
+   must not push the row's text out of a 240px pane. */
+
+/* Depth is a custom property set by the renderer and clamped here as a second
+   line of defence: six levels of indentation is 104px, and an eighth-level deck
+   must not push the row's text out of a 240px pane.
+
+   This sheet used to carry the same rule twice, once here and once in the
+   container-query section. One definition, because a second copy is a second
+   copy: it wins or loses on document order and nobody reading either one can
+   tell which. */
+.sfc-tree-row { padding-left: calc(8px + min(var(--sfc-depth, 0) * 16px, 96px)); }
+
+/* The rating row: up to four cells, coloured by meaning. The default rating (the
+   one Enter accepts) is raised, so "just press Enter" is discoverable without
+   reading the hint.
+
+   Three things here are load-bearing, and each one was a bug first:
+
+   1. **A grid, not four equal flex columns.** `flex: 1 1 0` forces equal widths
+      and lets them fall below the text's own width; Chinese labels have no
+      spaces, so a too-narrow cell does not truncate the label, it *stacks the
+      characters vertically* -- "困难" becomes a two-row column -- and
+      `overflow: hidden` then cuts it off. `minmax(88px, 1fr)` is the fix: the
+      cells stay equal while they fit, and past that the grid reflows to 2x2 by
+      itself, so the text is never asked to fit a box it cannot fit.
+   2. **The number is taken out of the flow.** It used to be a third in-flow
+      child competing with the label for the same width, which is what pushed
+      the label over the edge in a narrow pane.
+   3. **Nothing clips, and the row cannot be squeezed.** `overflow: hidden` on the
+      button turned "the text does not fit" into silent amputation, so it is gone.
+      And because this row lives in the study pane -- a flex column that scrolls
+      -- `flex: 0 0 auto` keeps it from being asked to give up height it does not
+      have to spare. */
+.sfc-rating {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
+  gap: var(--sfc-gap-sm);
+  align-items: stretch;
+  width: 100%;
+  flex: 0 0 auto;
+}
+.sfc-rating .sfc-btn {
+  position: relative;
+  flex-direction: column;
+  gap: 1px;
+  padding: 8px 14px;
+  background: var(--background-primary);
+  /* The label is the button's own text, not a child element. It used to be a
+     span, and in one environment a rule matching spans inside buttons removed it
+     -- four buttons reading "1 min" with no word on them, and nothing in this
+     stylesheet explained it (`overflow: hidden` + a collapsed inline box does it
+     too, for a centred button). A text node cannot be hidden without hiding the
+     button. */
+  font-size: var(--font-ui-small, 13px);
+  line-height: 1.3;
+  white-space: nowrap;
+  font-weight: var(--font-normal, 400);
+}
+.sfc-btn-interval {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+/* The number hint sits in the corner instead of taking a column of its own. */
+.sfc-rating .sfc-btn kbd {
+  position: absolute;
+  top: 3px;
+  right: 5px;
+  font-size: var(--font-ui-smaller);
+  line-height: 1;
+  opacity: 0.5;
+}
+.sfc-again { border-color: var(--color-red); }
+.sfc-hard { border-color: var(--color-orange); }
+.sfc-good { border-color: var(--color-green); }
+.sfc-easy { border-color: var(--color-blue); }
+.sfc-rating-default {
+  box-shadow: 0 0 0 1px var(--interactive-accent) inset;
+  background: var(--background-modifier-hover);
+}
+.sfc-secondary { display: flex; gap: var(--sfc-gap-sm); flex-wrap: wrap; }
+
+/* Verdict after an automatic grade. */
+.sfc-verdict {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--sfc-radius);
+  font-size: var(--font-ui-small);
+}
+.sfc-verdict-ok { background: var(--sfc-tint-green); }
+.sfc-verdict-bad { background: var(--sfc-tint-red); }
+.sfc-verdict-label { font-weight: 600; }
+/* The "correct answer:" line shown after a wrong answer. Tabular figures so a
+   column of numbers lines up. */
+.sfc-correct {
+  font-size: var(--font-ui-small);
+  font-variant-numeric: tabular-nums;
+}
+.sfc-ratio {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+/* Per-item breakdown: which blank / key point matched, and what was written. */
+.sfc-verdict-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  font-size: var(--font-ui-smaller);
+}
+.sfc-verdict-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    "mark label"
+    "given given"
+    "expected expected"
+    "ratio ratio";
+  column-gap: 6px;
+  row-gap: 2px;
+  align-items: baseline;
+  min-width: 0;
+}
+.sfc-verdict-item > .sfc-item-mark { grid-area: mark; }
+.sfc-verdict-item > .sfc-item-label { grid-area: label; }
+.sfc-verdict-item > .sfc-item-given { grid-area: given; }
+.sfc-verdict-item > .sfc-item-expected { grid-area: expected; }
+.sfc-verdict-item > .sfc-item-ratio { grid-area: ratio; margin-left: 0; }
+.sfc-item-mark { font-weight: 700; }
+.sfc-item-mark.sfc-verdict-ok { color: var(--color-green); background: transparent; }
+.sfc-item-mark.sfc-verdict-bad { color: var(--color-red); background: transparent; }
+.sfc-item-label { color: var(--text-muted); white-space: nowrap; }
+.sfc-item-given { color: var(--text-normal); }
+.sfc-item-expected { color: var(--color-green); }
+.sfc-item-ratio { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.sfc-countdown { font-variant-numeric: tabular-nums; }
+
+/* ===========================================================================
+   Answering: options, blanks, points
+   =========================================================================== */
+
+.sfc-options,
+.sfc-option-rows,
+.sfc-blank-rows,
+.sfc-points {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sfc-gap-sm);
+}
+.sfc-option-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "input remove"
+    "check check";
+  column-gap: 6px;
+  row-gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.sfc-option-row > .sfc-input { grid-area: input; min-width: 0; }
+.sfc-option-row > .sfc-check { grid-area: check; }
+.sfc-option-row > .sfc-icon { grid-area: remove; }
+.sfc-option {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  cursor: pointer;
+  text-align: left;
+  font-size: var(--font-ui-small);
+}
+.sfc-option:hover {
+  background: var(--background-modifier-hover);
+  border-color: var(--background-modifier-border-hover);
+}
+.sfc-option-letter {
+  min-width: 1.4em;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sfc-option-text { flex: 1; word-break: break-word; }
+.sfc-option-correct { border-color: var(--color-green); background: var(--sfc-tint-green); }
+.sfc-option-wrong { border-color: var(--color-red); background: var(--sfc-tint-red); }
+.sfc-option-missed { border-color: var(--color-yellow); border-style: dashed; }
+/* Strong enough to read at a glance: a picked option must not look like a hover.
+   `--interactive-accent-rgb` is an Obsidian token this codebase already uses. */
+.sfc-option-picked {
+  border-color: var(--interactive-accent);
+  background: var(--sfc-tint-accent);
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+  font-weight: 500;
+}
+.sfc-option-picked .sfc-option-letter { color: var(--interactive-accent); }
+.sfc-option-picked:hover {
+  border-color: var(--interactive-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+}
+.sfc-option-correct .sfc-option-letter,
+.sfc-option-wrong .sfc-option-letter { color: inherit; }
+
+/* A choice card whose options are missing from the structured field: a diagnosis
+   with a way to fix it, never a silent fall-through to a 显示答案 button. */
+.sfc-warn-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-red);
+  border-radius: var(--sfc-radius);
+  background: color-mix(in srgb, var(--color-red) 8%, transparent);
+}
+.sfc-warn-title { color: var(--color-red); font-weight: 600; }
+.sfc-option-submit:disabled { opacity: 0.5; cursor: default; }
+
+/* A cloze sentence with its holes live. The inputs sit in the text flow, so the
+   sentence reads normally instead of turning into a form. */
+.sfc-cloze {
+  line-height: 2.1;
+  word-break: break-word;
+}
+.sfc-cloze-text { white-space: pre-wrap; }
+.sfc-blank-input {
+  display: inline-block;
+  width: auto;
+  min-width: 3.5em;
+  max-width: 100%;
+  margin: 0 2px;
+  padding: 1px 6px;
+  border: 1px solid var(--interactive-accent);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font: inherit;
+  vertical-align: baseline;
+}
+.sfc-blank-input:focus { border-color: var(--interactive-accent); outline: 2px solid var(--interactive-accent); outline-offset: 1px; }
+.sfc-blank-input.sfc-blank-ok { border-color: var(--color-green); background: var(--sfc-tint-green); }
+.sfc-blank-input.sfc-blank-bad { border-color: var(--color-red); background: var(--sfc-tint-red); }
+.sfc-blank-expected {
+  display: block;
+  margin-left: 0;
+  color: var(--color-green);
+  font-size: var(--font-ui-smaller);
+}
+.sfc-blank-index { color: var(--text-muted); font-variant-numeric: tabular-nums; min-width: 2.2em; }
+.sfc-cut { border-color: var(--interactive-accent); color: var(--interactive-accent); }
+
+.sfc-answer-input,
+.sfc-input,
+select.sfc-input {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+}
+.sfc-input:focus,
+.sfc-answer-input:focus { border-color: var(--interactive-accent); }
+.sfc-textarea { resize: vertical; font-family: var(--font-text); }
+.sfc-input-cue { color: var(--text-faint); }
+
+.sfc-blank-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "index answer remove"
+    "cue cue cue"
+    "case case case";
+  column-gap: 6px;
+  row-gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.sfc-blank-row > .sfc-blank-index { grid-area: index; }
+.sfc-blank-row > .sfc-input:not(.sfc-input-cue) { grid-area: answer; min-width: 0; }
+.sfc-blank-row > .sfc-input-cue { grid-area: cue; min-width: 0; }
+.sfc-blank-row > .sfc-check { grid-area: case; }
+.sfc-blank-row > .sfc-icon { grid-area: remove; }
+.sfc-point-row { display: flex; align-items: center; gap: 8px; }
+.sfc-check {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  /* Chinese labels have no spaces; without this the browser breaks them
+     between any two characters and "区分大小写" stacks vertically. */
+  white-space: nowrap;
+}
+.sfc-answer-body { margin-top: 2px; }
+
+/* ===========================================================================
+   The studio form
+   =========================================================================== */
+
+.sfc-form { display: flex; flex-direction: column; gap: var(--sfc-gap); }
+/* A field can be narrower than the pane (a two-up form, a modal, a nested split).
+   Making it its own container lets its rows respond to that, not to the page. One
+   rule, not two: this selector used to be defined twice with the container query in
+   the first and the layout in the second, which is a definition split across two
+   places for no gain. */
+.sfc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  container-type: inline-size;
+  container-name: sfc-field;
+}
+.sfc-kinds { display: flex; gap: 4px; flex-wrap: wrap; }
+.sfc-field-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.sfc-field-body { display: flex; flex-direction: column; gap: 4px; }
+.sfc-field-hint {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+}
+/* The rendered view of a field, so an inserted image is visible while writing
+   rather than represented by a line of embed syntax. */
+.sfc-field-preview {
+  padding: 6px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  max-height: 320px;
+  overflow: auto;
+}
+.sfc-field-preview:empty { display: none; }
+/* Collapsed with a class rather than by removing it, so the textarea keeps its
+   caret, selection and scroll position while the preview is showing. */
+.sfc-hidden { display: none; }
+.sfc-media-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+}
+/* A live microphone has to be obvious: the button is the only sign it is on, and
+   a silent recorder is indistinguishable from one listening without being asked. */
+.sfc-recording {
+  background: var(--background-modifier-error);
+  border-color: var(--background-modifier-error);
+  color: var(--text-on-accent);
+}
+.sfc-preview { display: flex; flex-direction: column; gap: 4px; }
+.sfc-preview-body {
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-secondary);
+}
+/* Link editing: the picker's choices are rows, and the studio's three-way
+   choice is a dropdown that must not be squeezed by the label row. */
+.sfc-link-choice {
+  display: block;
+  width: 100%;
+  margin: 2px 0;
+  text-align: left;
+}
+.sfc-link-select { flex: 1 1 auto; max-width: 100%; }
+.sfc-linked {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.sfc-editing-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--background-modifier-hover);
+  font-size: var(--font-ui-smaller);
+}
+.sfc-link-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.sfc-link-row > .sfc-link-select { flex: 1 1 100%; min-width: 0; }
+.sfc-link-toggle { margin: 0; }
+.sfc-link-label { font-size: var(--font-ui-small); cursor: pointer; }
+.sfc-link-toggle:disabled + .sfc-link-label { cursor: default; }
+.sfc-errors {
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-error);
+  border-radius: var(--sfc-radius);
+  background: color-mix(in srgb, var(--color-red) 8%, transparent);
+}
+.sfc-errors-title {
+  font-weight: 600;
+  font-size: var(--font-ui-small);
+  margin-bottom: 4px;
+}
+.sfc-error-line { font-size: var(--font-ui-smaller); }
+
+/* The options editor: a numbered row per option, with the correctness checkbox
+   at the end where the eye lands after reading the text. */
+.sfc-option-rows .sfc-input { flex: 1; }
+.sfc-option-correct .sfc-option-text { font-weight: 500; }
+
+/* ===========================================================================
+   The library: filters, the deck tree, rows
+   =========================================================================== */
+
+.sfc-filters {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sfc-gap-sm);
+}
+
+.sfc-tree-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 6px;
+}
+.sfc-deck-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "main"
+    "actions";
+  column-gap: 8px;
+  row-gap: 4px;
+  padding: 4px 8px;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: sfc-row;
+}
+.sfc-deck-row .sfc-row-main { grid-area: main; }
+.sfc-deck-row .sfc-row-actions { grid-area: actions; }
+.sfc-deck-row:hover { background: var(--background-modifier-hover); }
+.sfc-tree-toggle {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--sfc-radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: var(--font-ui-smaller);
+  line-height: 1;
+  box-shadow: none;
+}
+.sfc-tree-toggle:hover { color: var(--text-normal); background: var(--background-modifier-border); }
+/* A childless deck keeps the space, so names at one depth line up. */
+.sfc-tree-spacer { display: inline-block; }
+.sfc-tree-label {
+  flex: 1 1 auto;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sfc-tree-count {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+/* The only feedback that a drop is possible; without it the cursor is the sole
+   signal and it vanishes mid-drag. */
+.sfc-drop-target {
+  outline: 2px dashed var(--interactive-accent);
+  outline-offset: -2px;
+  background: var(--background-modifier-hover);
+}
+
+/* List rows -- decks, cards, wrong answers and their odd rows all share it.
+   The entry animation lives here rather than in the motion section so this is
+   the single definition of the selector; the delay is set inline by the caller
+   and clamped there, so a 200-card deck does not leave its last row waiting. */
+.sfc-row {
+  /* Narrow-first Grid: title/main on one line, actions on the next. The wide
+     query in the container section turns this into one line again. Grid is what
+     stops the action buttons from squeezing the title to a single character:
+     `minmax(0, 1fr)` lets the title column shrink and ellipsis, while the
+     actions column is placed, not fought over. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "main"
+    "actions";
+  column-gap: 8px;
+  row-gap: 4px;
+  align-items: center;
+  padding: 5px 8px;
+  border-radius: var(--sfc-radius);
+
+  min-width: 0;
+  container-type: inline-size;
+  container-name: sfc-row;
+}
+/* The always-present "..." button for rows that have secondary actions. It is a
+   real element at every width; only its visibility changes. A pseudo-element
+   was the previous attempt and the literal character was lost on disk, leaving
+   a narrow pane with hidden buttons and no visible entry at all. */
+.sfc-row-actions:has(.sfc-row-menu) > .sfc-btn:not(.sfc-row-menu) { display: none; }
+.sfc-row-menu { display: inline-flex; font-weight: 600; letter-spacing: 1px; }
+/* Rows that put one button directly beside the label (the deck picker) still
+   land in the actions area instead of stretching over the whole grid cell. */
+.sfc-row > .sfc-btn { grid-area: actions; justify-self: start; }
+
+/* The clickable part of a row: the whole left side, so the common action is one
+   click anywhere on the card rather than a hunt for the right button. */
+.sfc-clickable { cursor: pointer; }
+.sfc-clickable:hover .sfc-row-title { color: var(--text-accent); }
+.sfc-clickable:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+  border-radius: var(--sfc-radius);
+}
+/* "Already studied", which is a different question from the scheduler's
+   new/learning/review state. Tinted rather than neutral so it reads as a fact
+   about the user rather than another system label. */
+.sfc-studied {
+  background: color-mix(in srgb, var(--color-green) 16%, transparent);
+  color: var(--color-green);
+}
+.sfc-card-row { cursor: default; }
+.sfc-card-row[draggable="true"] { cursor: grab; }
+.sfc-card-row[draggable="true"]:active { cursor: grabbing; }
+.sfc-row-main {
+  grid-area: main;
+  display: flex;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.sfc-row-title {
+  /* Narrow-first: the title gets the full row. The old `flex: 1 1 160px`
+     competed with a non-shrinking button group and lost, which is why a 415px
+     pane showed one character of the question. */
+  flex: 1 1 100%;
+  min-width: 0;
+  word-break: break-word;
+}
+.sfc-row-actions {
+  grid-area: actions;
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+  /* Always at full strength. Hiding these until hover saved a little clutter and
+     cost the affordance: a row whose actions appear only under the pointer looks,
+     at rest, like a row with no actions. */
+  flex: 0 0 auto;
+}
+.sfc-wrong-row {
+  grid-template-areas:
+    "main"
+    "meta"
+    "actions";
+}
+.sfc-wrong-row .sfc-wrong-meta { grid-area: meta; }
+.sfc-wrong-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* ===========================================================================
+   The badge inside a note
+   =========================================================================== */
+
+.sfc-block-badge {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--background-modifier-border);
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--font-ui-smaller);
+}
+.sfc-block-badge:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
+.sfc-block-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* Modal rows use the same page-container rules as the pane rows. */
+  container-type: inline-size;
+  container-name: sfc-page;
+}
+
+/* ===========================================================================
+   Settings: the legacy group
+   =========================================================================== */
+
+.sfc-legacy-settings {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-left: 2px solid var(--background-modifier-border);
+}
+
+/* ===========================================================================
+   The status bar entry
+   =========================================================================== */
+
+.sfc-status { cursor: pointer; }
+/* ===========================================================================
+   Ordering: the sort bar, the "up next" preview, and the sort modal
+   =========================================================================== */
+
+/* The bar sits under the header, spanning the pane. `flex-basis: 100%` inside
+   the header's wrapped flex would work too, but a separate row keeps the header's
+   own wrapping from moving the button around as the deck filter grows. */
+.sfc-sort-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  flex-wrap: wrap;
+}
+/* The button reads as a statement rather than a control ("新卡按手动位置 · 复习随机"),
+   so it is muted until the pointer is on it. */
+.sfc-sort-button { gap: 4px; color: var(--text-muted); }
+.sfc-sort-button:hover { color: var(--text-normal); }
+
+/* What is coming after the card on screen. Deliberately quiet: it is reference
+   material during a review, not a second queue to read. */
+.sfc-upcoming {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.sfc-upcoming-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--sfc-gap-sm);
+  row-gap: 2px;
+  align-items: center;
+  padding: 3px 6px;
+  border-radius: var(--sfc-radius);
+  cursor: pointer;
+  min-width: 0;
+}
+.sfc-upcoming-row > .sfc-muted { grid-column: 1 / -1; }
+.sfc-upcoming-rank {
+  min-width: 1.1em;
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+.sfc-upcoming-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-ui-small);
+}
+
+/* The order picker. */
+.sfc-sort-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 10px 0;
+}
+/* A label wraps the radio and its text, so the whole row is the hit target --
+   clicking the word is what people try first. */
+.sfc-sort-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--sfc-radius);
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+}
+.sfc-sort-option:hover { background: var(--background-modifier-hover); }
+.sfc-sort-option input { margin: 0; }
+
+/* The manual-order editor. */
+.sfc-reorder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 45vh;
+  overflow-y: auto;
+  margin: 8px 0;
+}
+.sfc-reorder-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--sfc-radius);
+}
+/* The row being dragged, so the drop is not a guess. */
+.sfc-reorder-dragging { opacity: 0.5; }
+.sfc-reorder-over {
+  border-color: var(--interactive-accent);
+  background: var(--background-modifier-hover);
+}
+.sfc-reorder-index {
+  width: 4.5em;
+  padding: 2px 6px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.sfc-reorder-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-ui-small);
+}
+.sfc-reorder-move {
+  display: flex;
+  gap: 2px;
+}
+/* The step input in the manual-order editor: narrow, because it holds a small
+   number and a wide box next to a list reads as a field to fill in. */
+.sfc-reorder-step { max-width: 5em; }
+/* ===========================================================================
+   Container queries: the pane's own width, not the window's.
+
+   All of this is progressive enhancement. The default rules above are the wide
+   layout, so an older host that ignores `@container` loses nothing.
+   =========================================================================== */
+/* ===========================================================================
+   Component-wide basics
+
+   The default above is the compact layout. These queries only *enhance* it
+   when a component is actually wide enough; a split pane that is 415px wide
+   never needs a window measurement to get the compact form, because compact is
+   what it starts with.
+   =========================================================================== */
+.sfc-media-tools > .sfc-muted { display: none; }
+.sfc-page,
+.sfc-row,
+.sfc-row-main,
+.sfc-field,
+.sfc-field-body,
+.sfc-question,
+.sfc-answer,
+.sfc-upcoming,
+.sfc-cloze { min-width: 0; }
+
+@container sfc-page (min-width: 520px) {
+  .sfc-tag { display: inline-block; }
+}
+@container sfc-page (min-width: 560px) {
+  .sfc-header-main { flex: 1 1 auto; }
+  .sfc-progress { flex: 0 1 220px; }
+  .sfc-filters { flex-direction: row; align-items: center; }
+  .sfc-meta { gap: 6px; }
+  .sfc-upcoming-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .sfc-upcoming-row > .sfc-muted { grid-column: auto; }
+}
+
+@container sfc-field (min-width: 480px) {
+  .sfc-option-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "input check remove";
+  }
+  .sfc-media-tools > .sfc-muted { display: inline; }
+}
+@container sfc-field (min-width: 560px) {
+  .sfc-blank-row {
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto auto;
+    grid-template-areas: "index answer cue check remove";
+  }
+}
+
+@container sfc-row (min-width: 420px) {
+  /* There is room for the labelled buttons again: show them, hide the "...". */
+  .sfc-row-actions:has(.sfc-row-menu) > .sfc-btn { display: inline-flex; }
+  .sfc-row-actions > .sfc-row-menu { display: none; }
+  .sfc-row-actions { justify-content: flex-end; }
+}
+@container sfc-page (min-width: 620px) {
+  /* Wide enough for one line: title on the left, actions on the right.
+     This lives on the page container rather than the row's own: a container
+     query cannot restyle its own container, only its descendants, and the row
+     *is* the container. The page tracks the row's width here because rows span
+     the list. */
+  .sfc-row:not(.sfc-wrong-row),
+  .sfc-deck-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "main actions";
+    row-gap: 0;
+  }
+  .sfc-row-title,
+  .sfc-tree-label { flex: 1 1 auto; }
+}
+/* Last, so it outranks the padding shorthands on .sfc-row / .sfc-deck-row. */
+
+/* ===========================================================================
+   v4 components: panels, stats, heatmap, bars.
+
+   The narrow layout is a column of these panels; the wide layout only adds
+   columns. Nothing here hides content inside a panel.
+   =========================================================================== */
+.sfc-list.sfc-panel { padding: 4px 6px; }
+.sfc-review-panel { background: var(--background-primary); }
+.sfc-form.sfc-panel { padding: 10px 12px; }
+.sfc-session-banner,
+.sfc-today-preview { margin-bottom: 0; }
+.sfc-session-done { text-align: center; }
+
+
+.sfc-row-plain {
+  padding: 3px 6px;
+}
+.sfc-selected {
+  background: var(--background-modifier-hover);
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+
+
+/* Wider panes: more columns, same panels. The three tiers are the family's, not
+   this pane's: 640px is where three cards fit, 1000px where six do, and the two
+   narrow steps below keep a squeezed pane from drawing six unreadable cards. A
+   sheet that answered only its own width is how one pane came to add a column at
+   720px while the other did at 640px. */
+@container sfc-page (min-width: 640px) {
+  .sfc-stat-grid { grid-template-columns: repeat(3, 1fr); }
+}
+@container sfc-page (min-width: 1000px) {
+  .sfc-stat-grid { grid-template-columns: repeat(6, 1fr); }
+}
+/* Collapsible panel sections: a short pane should be able to hide the blocks
+   the user is not reading right now instead of forcing a long scroll. */
+
+/* Home: one column by default; the wide query only adds columns. */
+@container sfc-page (min-width: 640px) {
+  .sfc-home-grid {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    align-items: start;
+  }
+  .sfc-home-grid > .sfc-panel:first-child { grid-row: span 2; }
+}
+
+/* Picker/editor lists keep the modal usable instead of growing past the window. */
+.sfc-picker-list {
+  max-height: 45vh;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius-lg);
+}
+.sfc-row-dragging { opacity: 0.5; }
+.sfc-row-drop { outline: 2px dashed var(--interactive-accent); outline-offset: -2px; }
+/* Narrow stat grid: six tiny cards are harder to read than a 2x3 block. */
+@container sfc-page (max-width: 420px) {
+  .sfc-stat-grid { grid-template-columns: repeat(2, 1fr); }
+}
+@container sfc-page (max-width: 320px) {
+  .sfc-stat-grid { grid-template-columns: 1fr; }
+}
+/* ===========================================================================
+   AI 制卡工作台（独立页）
+
+   A three-column workspace: material on the left, the run and its draft in the
+   middle, the process trace on the right. The trace column scrolls on its own
+   because a long prompt must not push the draft editor out of view, and the
+   columns collapse to one at narrow widths -- the pane is often a sidebar.
+   =========================================================================== */
+.sfc-aiw { display: flex; flex-direction: column; gap: var(--sfc-gap); min-width: 0; padding: var(--sfc-gap); }
+.sfc-aiw-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--sfc-gap-sm); }
+.sfc-aiw-title h3 { margin: 0 0 2px 0; }
+.sfc-aiw-columns {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(320px, 1.4fr) minmax(280px, 1fr);
+  gap: var(--sfc-gap);
+  align-items: start;
+  min-width: 0;
+}
+.sfc-aiw-left, .sfc-aiw-middle, .sfc-aiw-right {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sfc-gap-sm);
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius-lg);
+  background: var(--background-secondary);
+}
+.sfc-aiw-right { max-height: 76vh; overflow: auto; }
+.sfc-aiw-section-title { color: var(--text-normal); font-size: var(--font-ui-small); font-weight: var(--font-semibold); }
+.sfc-aiw-note-list, .sfc-aiw-context-list, .sfc-aiw-trace-list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sfc-aiw-note-list { max-height: 240px; overflow: auto; }
+.sfc-aiw-note-row, .sfc-aiw-context-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+}
+.sfc-aiw-note-row .sfc-small, .sfc-aiw-context-row .sfc-small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sfc-aiw-warn { color: var(--color-orange); }
+.sfc-aiw-option-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sfc-aiw-option-row .sfc-input { flex: 1 1 auto; min-width: 0; }
+.sfc-aiw-trace-head { display: flex; flex-direction: column; gap: 4px; }
+.sfc-aiw-step { border-left: 3px solid var(--background-modifier-border); padding-left: 8px; }
+.sfc-aiw-step[open] { border-left-color: var(--interactive-accent); }
+.sfc-aiw-step-kind {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: var(--sfc-radius-pill);
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+.sfc-aiw-step-body { padding: 4px 0 6px 0; }
+.sfc-aiw-pre {
+  max-height: 260px;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  border-radius: var(--sfc-radius);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+@media (max-width: 900px) {
+  .sfc-aiw-columns { grid-template-columns: 1fr; }
+  .sfc-aiw-right { max-height: none; }
+}
+
+/* ===========================================================================
+   The floating AI workspace (`aiStudioPanel.ts`).
+
+   Deliberately not a Modal: no backdrop, nothing dimmed, and the note beside it
+   stays usable while cards are made from it. `--layer-popover` (30) is the
+   layer Obsidian puts popovers on -- above the workspace and the side docks,
+   below menus (65), notices (60) and modals (50), so a dialog opened *from* the
+   panel is never behind it.
+
+   Hierarchy without a shadow, per the design contract: a hairline border plus
+   one surface step (bar on `--background-secondary`, body on
+   `--background-primary`). A shadow would be the one part of this a theme could
+   not match.
+   =========================================================================== */
+.sfc-aiw-panel {
+  position: fixed;
+  z-index: var(--layer-popover, 30);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  /* Auto rather than a size: the inline height wins while expanded, and this is
+     what lets the panel collapse to its bar when minimized. */
+  height: auto;
+  overflow: hidden;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--sfc-radius-lg);
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+.sfc-aiw-panel-attention { border-color: var(--interactive-accent); }
+.sfc-aiw-panel-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sfc-gap-sm);
+  flex: 0 0 auto;
+  padding: 2px 4px 2px var(--sfc-gap-sm);
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  cursor: move;
+  user-select: none;
+}
+.sfc-aiw-panel-grip-icon { display: flex; color: var(--text-faint); }
+.sfc-aiw-panel-controls { display: flex; gap: 2px; margin-left: auto; }
+.sfc-aiw-panel-control {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--sfc-radius);
+  background: transparent;
+  color: var(--text-muted);
+  box-shadow: none;
+  cursor: pointer;
+}
+.sfc-aiw-panel-control:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.sfc-aiw-panel-control:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 1px; }
+.sfc-aiw-panel-min .sfc-aiw-panel-body,
+.sfc-aiw-panel-min .sfc-aiw-panel-corner { display: none; }
+.sfc-aiw-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  /* The pane's own three columns answer to the panel, not to the window: the
+     same 1000px viewport holds a 500px panel, and a viewport media query would
+     keep three columns squeezed into it. */
+  container: sfc-aiw-panel / inline-size;
+}
+.sfc-aiw-panel-corner {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, var(--background-modifier-border) 50%);
+}
+@container sfc-aiw-panel (max-width: 980px) {
+  .sfc-aiw-columns { grid-template-columns: minmax(0, 1fr); }
+}
+@container sfc-aiw-panel (min-width: 1px) {
+  /* The panel body scrolls as one page, so a column with its own 76vh cap would
+     simply be cut off inside it. */
+  .sfc-aiw-right { max-height: none; }
+}
