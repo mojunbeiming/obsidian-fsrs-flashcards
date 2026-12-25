@@ -44,7 +44,9 @@ test("private key blocks, bearer headers and provider tokens are detected", () =
   assert.ok(hasSecrets("AKIAABCDEFGHIJKLMNOP"));
   assert.ok(hasSecrets("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
   assert.ok(hasSecrets("xoxb-1234567890-abcdefghijkl"));
-  assert.ok(hasSecrets("AIzaabcdefghijklmnopqrstuvwxyz012345678"));
+  // Assemble the deliberately fake provider-shaped token at runtime so
+  // secret scanners do not mistake this detection fixture for a credential.
+  assert.ok(hasSecrets("AIza" + "A".repeat(35)));
   assert.ok(hasSecrets("https://alice:hunter2@example.com/path"));
 });
 
