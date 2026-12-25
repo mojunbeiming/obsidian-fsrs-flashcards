@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="闪卡">
+  <rect width="64" height="64" rx="16" fill="#c2542e"/>
+  <g fill="none" stroke="#fff9f2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="16" y="20" width="26" height="32" rx="4" fill="#fff9f2" stroke="none" opacity="0.35"/>
+    <rect x="22" y="14" width="26" height="32" rx="4" fill="#c2542e"/>
+    <path d="M28 24h14M28 31h10M28 38h12"/>
+  </g>
+</svg>

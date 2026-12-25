@@ -1,0 +1,20 @@
+{
+  "name": "闪卡复习",
+  "short_name": "闪卡",
+  "description": "在手机上复习 Obsidian 里的闪卡，勾掉任务板上的任务。",
+  "start_url": "/#/home",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f7f5f0",
+  "theme_color": "#c2542e",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/client/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
