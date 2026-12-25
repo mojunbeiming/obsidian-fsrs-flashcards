@@ -978,7 +978,6 @@ class DshChatPane {
     const menu = document.body.createDiv({ cls: className });
     render(menu);
     const rect = anchor.getBoundingClientRect();
-    menu.style.position = "fixed";
     menu.style.left = String(Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, rect.right - menu.offsetWidth))) + "px";
     menu.style.top = String(Math.max(8, rect.top - menu.offsetHeight - 8)) + "px";
     const onDown = (event: MouseEvent) => {
@@ -1097,7 +1096,6 @@ class DshChatPane {
       }
     }
     const rect = anchor.getBoundingClientRect();
-    menu.style.position = "fixed";
     const height = menu.offsetHeight;
     const below = rect.bottom + 6;
     const top = below + height <= window.innerHeight - 8 ? below : rect.top - height - 6;
@@ -1737,7 +1735,7 @@ class DshChatPane {
 
   private autoGrowInput(): void {
     if (!this.inputEl) return;
-    this.inputEl.style.setProperty("--sfc-dsh-input-height", "0px");
+    this.inputEl.style.removeProperty("--sfc-dsh-input-height");
     this.inputEl.style.setProperty("--sfc-dsh-input-height", String(Math.min(160, Math.max(36, this.inputEl.scrollHeight))) + "px");
   }
 

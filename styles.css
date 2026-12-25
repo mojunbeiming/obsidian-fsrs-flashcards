@@ -2730,6 +2730,7 @@ details:not([open]) > .sfc-details-summary::after { content: "▸"; }
 
 .sfc-sortable { position: relative; }
 .sfc-sort-line { position: absolute; left: 0; right: 0; height: 2px; border-radius: 2px; background: var(--interactive-accent); display: none; z-index: 8; pointer-events: none; }
+.sfc-sort-line.is-visible { display: block; }
 .sfc-drag-ghost { width: var(--sfc-ghost-width, auto); height: var(--sfc-ghost-height, auto); position: fixed; z-index: 999; overflow: hidden; pointer-events: none; opacity: 0.95; transform: scale(1.01); background: var(--background-primary); border: 1px solid var(--interactive-accent); border-radius: var(--sfc-radius); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
 body.sfc-dragging-active { user-select: none; }
 body.sfc-dragging-active * { cursor: grabbing !important; }
@@ -2947,7 +2948,8 @@ body.sfc-dragging-active * { cursor: grabbing !important; }
 .sfc-dsh-memory-block { padding: 6px 10px 0; display: flex; flex-direction: column; gap: 3px; }
 .sfc-dsh-memory-label { font-size: var(--font-ui-small); font-weight: 600; }
 .sfc-dsh-memory-input { width: 100%; resize: vertical; min-height: 100px; max-height: 260px; font-size: var(--font-ui-smaller); padding: 6px 8px; border: var(--sfc-hairline); border-radius: var(--sfc-radius); background: var(--background-primary); }
-.sfc-dsh-menu { z-index: 1000; min-width: 240px; max-width: 320px; max-height: 60vh; overflow-y: auto; padding: 4px; border: 1px solid var(--background-modifier-border); border-radius: var(--sfc-radius-lg); background: var(--background-primary); box-shadow: var(--shadow-s); }
+.sfc-dsh-menu { position: fixed; z-index: 1000; min-width: 240px; max-width: 320px; max-height: 60vh; overflow-y: auto; padding: 4px; border: 1px solid var(--background-modifier-border); border-radius: var(--sfc-radius-lg); background: var(--background-primary); box-shadow: var(--shadow-s); }
+.sfc-clipboard-probe { position: fixed; opacity: 0; pointer-events: none; }
 .sfc-dsh-menu-title { padding: 6px 8px 3px; color: var(--text-faint); font-size: var(--font-ui-smaller); font-weight: 600; }
 .sfc-dsh-menu-item { display: flex; align-items: center; width: 100%; gap: 8px; padding: 5px 8px; border: 0; border-radius: var(--sfc-radius); background: transparent; text-align: left; }
 .sfc-dsh-menu-item:hover, .sfc-dsh-menu-item.is-active { background: var(--background-modifier-hover); }

@@ -404,7 +404,7 @@ export async function aiPage(context: {
       .map((turn) => ({ role: turn.role, text: turn.text }));
     history.push({ role: "user", text });
     input.value = "";
-    input.style.height = "";
+    input.style.removeProperty("height");
     turns.push({ role: "user", text, at: Date.now() });
     renderThread();
     void call({
@@ -428,6 +428,7 @@ export async function aiPage(context: {
       return;
     }
     input.value = "";
+    input.style.removeProperty("height");
     void call({
       action: action.id,
       cardId: cardView?.id,
@@ -444,7 +445,7 @@ export async function aiPage(context: {
     }
   });
   input.addEventListener("input", () => {
-    input.style.height = "auto";
+    input.style.removeProperty("height");
     input.style.height = Math.min(input.scrollHeight, 180) + "px";
   });
 

@@ -77,7 +77,7 @@ export function growBars(rects: Iterable<SVGElement>, step = 24): void {
 /** Draw a radar polygon with the stroke-dash trick (pathLength must be 1). */
 export function drawRadar(polygon: SVGElement | null): void {
   if (!polygon) return;
-  (polygon as SVGGeometryElement).style.strokeDasharray = "1";
+  polygon.setAttribute("stroke-dasharray", "1");
   polygon.animate(
     [{ strokeDashoffset: "1" }, { strokeDashoffset: "0" }],
     { duration: 900, easing: "ease-out", fill: "both" },
@@ -130,7 +130,6 @@ export function animateNumber(element: HTMLElement, to: number, options: NumberO
 
 /** Grow a progress bar from zero to its ratio. */
 export function animateWidth(element: HTMLElement, ratio: number, delay = 0): void {
-  element.style.width = "0%";
   element.animate(
     [{ width: "0%" }, { width: (Math.max(0, Math.min(1, ratio)) * 100).toFixed(1) + "%" }],
     { duration: 520, delay, easing: EASE, fill: "both" },
@@ -145,7 +144,7 @@ export function motionPausedNote(setting: MotionSetting | undefined): string | n
 /** Draw a sampled line/polyline with the dash trick. */
 export function drawLine(path: SVGElement | null): void {
   if (!path) return;
-  (path as SVGGeometryElement).style.strokeDasharray = "1";
+  path.setAttribute("stroke-dasharray", "1");
   path.animate(
     [{ strokeDashoffset: "1" }, { strokeDashoffset: "0" }],
     { duration: 760, delay: 120, easing: "ease-out", fill: "both" },

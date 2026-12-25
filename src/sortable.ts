@@ -105,7 +105,7 @@ export function makeSortable(container: HTMLElement, options: SortableOptions): 
     const { row, ghost, pointerId, to, from, id, frame } = state;
     if (frame != null) window.cancelAnimationFrame(frame);
     ghost.remove();
-    line.style.display = "none";
+    line.classList.remove("is-visible");
     row.classList.remove("is-dragging");
     document.body.classList.remove("sfc-dragging-active");
     state = null;
@@ -159,7 +159,7 @@ export function makeSortable(container: HTMLElement, options: SortableOptions): 
     document.body.appendChild(ghost);
     row.classList.add("is-dragging");
     document.body.classList.add("sfc-dragging-active");
-    line.style.display = "block";
+    line.classList.add("is-visible");
     state = {
       row,
       id: rowId(row),

@@ -5,7 +5,9 @@
  * content: card prompts are already sanitised server-side, but a single
  * `innerHTML` on a live element is how that guarantee gets lost in a later
  * refactor. `raw()` is the one deliberate door for HTML that the server vouches
- * for, and it is named so that every use is visible.
+ * for, and it is named so that every use is visible. It parses that HTML in an
+ * inert document and then moves the resulting nodes into the live page; no
+ * string is assigned to a live element's `innerHTML`.
  */
 
 export type Child = Node | string | null | undefined | false;
@@ -35,7 +37,8 @@ export function append(parent: Node, children?: Child | Child[]): void {
 export function raw(html: string, className?: string): HTMLDivElement {
   const node = document.createElement("div");
   if (className) node.className = className;
-  node.innerHTML = html;
+  const parsed = new DOMParser().parseFromString(html, "text/html");
+  for (const child of Array.from(parsed.body.childNodes)) node.appendChild(child);
   return node;
 }
 

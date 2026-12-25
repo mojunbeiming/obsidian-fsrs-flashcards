@@ -1,7 +1,7 @@
 {
   "id": "sfc-flashcards",
   "name": "FSRS Flashcards",
-  "version": "0.23.0",
+  "version": "0.23.1",
   "minAppVersion": "1.7.2",
   "description": "Create flashcards from notes and review with FSRS-5: seven question types, automatic grading, wrong-answer review, images and audio. Includes achievements, charts, a cognitive-domain map, LAN phone review and optional local DSH Agent chat.",
   "author": "Helfas",

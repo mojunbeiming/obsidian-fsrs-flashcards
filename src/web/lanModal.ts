@@ -18,8 +18,7 @@ function copyText(text: string): Promise<boolean> {
   }
   const area = document.createElement("textarea");
   area.value = text;
-  area.style.position = "fixed";
-  area.style.opacity = "0";
+  area.classList.add("sfc-clipboard-probe");
   document.body.appendChild(area);
   area.select();
   let ok = false;
