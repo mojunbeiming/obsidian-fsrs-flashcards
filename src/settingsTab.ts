@@ -1,13 +1,17 @@
 /** 设置界面：学习上限、卡片语法、制卡与判卷、错题、诊断。 */
 
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, FileSystemAdapter, Notice, Platform, PluginSettingTab, Setting } from "obsidian";
 import { RATINGS, RATING_TEXT, type Rating } from "../sdk/src/fsrs";
 import type { QuestionKind } from "../sdk/src/types";
 import { ALL_KINDS, KIND_LABEL } from "./studio";
 import { NEW_ORDERS, REVIEW_ORDERS, orderLabel, type NewOrder, type ReviewOrder } from "../sdk/src/sort";
-import { hostGate, openHostEntry } from "./aiBridge";
-import { EXPLANATION_PARTS, type FlashcardSettings } from "./settings";
+import { checkDsh, resolveDshCommand, resolveDshCwd } from "./dsh/dshProfile";
+import { ensureAgentSkill } from "./agentSkillInstall";
 import type SfcFlashcards from "./main";
+import type { FlashcardSettings } from "./settings";
+import { readAutoStart, writeAutoStart } from "./web/lanServer";
+import { AI_PROVIDER_GROUPS, providerById } from "../sdk/src/aiProviders";
+import { ownAiBackend } from "./aiOwn";
 
 /**
  * The card extractor's own AI settings.
@@ -15,143 +19,7 @@ import type SfcFlashcards from "./main";
  * Provider, endpoint and key moved to the AI Host; what remains here is what
  * the extractor should produce, which is the part the host cannot know.
  */
-function renderCardSettings(
-  containerEl: HTMLElement,
-  save: (patch: Partial<FlashcardSettings>) => void,
-  settings: FlashcardSettings,
-): void {
-  new Setting(containerEl)
-    .setName("一次最多几张图片")
-    .setDesc("上限 20。图片越多回复越慢，也越容易被截断。")
-    .addText((text) =>
-      text.setValue(String(settings.aiMaxImages)).onChange((value) => {
-        const count = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(count)) save({ aiMaxImages: Math.max(1, Math.min(20, count)) });
-      }),
-    );
 
-  new Setting(containerEl)
-    .setName("一次最多生成几张卡片")
-    .setDesc("上限 50。超出上限的卡片会被忽略，并在面板上说明。")
-    .addText((text) =>
-      text.setValue(String(settings.aiMaxCards)).onChange((value) => {
-        const count = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(count)) save({ aiMaxCards: Math.max(1, Math.min(50, count)) });
-      }),
-    );
-
-  new Setting(containerEl)
-    .setName("允许的题型")
-    .setDesc(
-      "模型的回复只能使用这些题型。关掉某一项，等于告诉模型不要出这种卡；" +
-        "「自动识别题型」关掉后，制卡页会从这里面让你手动挑。",
-    );
-  for (const kind of ALL_KINDS) {
-    // `custom` is left out of the extractor on purpose, so it is not offered here
-    // either: a custom card's grading depends on configuration a model cannot
-    // supply, and asking for one produces an unmarkable card.
-    if (kind === "custom") continue;
-    new Setting(containerEl)
-      .setName(`  ${KIND_LABEL[kind]}`)
-      .addToggle((toggle) =>
-        toggle.setValue(settings.aiKinds.includes(kind)).onChange((value) => {
-          const next = new Set(settings.aiKinds);
-          if (value) next.add(kind);
-          else next.delete(kind);
-          // Never empty: "no kinds allowed" is not a request the panel can make,
-          // and an empty list would produce a prompt naming no kind.
-          if (!next.size) return;
-          save({ aiKinds: ALL_KINDS.filter((entry) => next.has(entry)) });
-        }),
-      );
-  }
-
-  new Setting(containerEl)
-    .setName("默认牌组")
-    .setDesc("AI 卡片落在这个牌组里。留空表示用制卡页上当前填的牌组。")
-    .addText((text) => text.setValue(settings.aiDeck).onChange((value) => save({ aiDeck: value.trim() })));
-
-  new Setting(containerEl)
-    .setName("识别时顺带生成解析")
-    .setDesc(
-      "默认关闭。关闭时识别只填材料本身；题目缺答案也不会被编一个。" +
-        "打开后，识别材料时会连同解析一起生成（仍然只能依据材料）。" +
-        "关掉后可以在制卡页按「让 AI 生成解析」，或右键某一栏单独生成。",
-    )
-    .addToggle((toggle) =>
-      toggle.setValue(settings.aiGenerateExplanation).onChange((value) => save({ aiGenerateExplanation: value })),
-    );
-
-  new Setting(containerEl)
-    .setName("解析包含哪些分节")
-    .setDesc("「让 AI 生成解析」时按顺序写这些小节。至少保留一个；全部关掉时回退到解析和要点。");
-  for (const part of EXPLANATION_PARTS) {
-    new Setting(containerEl)
-      .setName(`  ${part}`)
-      .addToggle((toggle) =>
-        toggle.setValue(settings.aiExplanationParts.includes(part)).onChange((value) => {
-          const next = new Set(settings.aiExplanationParts);
-          if (value) next.add(part);
-          else next.delete(part);
-          if (!next.size) return;
-          save({ aiExplanationParts: EXPLANATION_PARTS.filter((entry) => next.has(entry)) });
-        }),
-      );
-  }
-
-  new Setting(containerEl)
-    .setName("工作台默认来源")
-    .setDesc("打开 AI 制卡工作台时默认选中的素材来源。图片上传不会改变这个默认值。")
-    .addDropdown((dropdown) =>
-      dropdown
-        .addOption("text", "文本")
-        .addOption("selection", "当前选区")
-        .addOption("folder", "笔记库文件夹")
-        .addOption("image", "图片")
-        .setValue(settings.aiDefaultSource)
-        .onChange((value) => save({ aiDefaultSource: value as "text" | "selection" | "folder" | "image" })),
-    );
-
-  new Setting(containerEl)
-    .setName("上下文：最多几篇笔记")
-    .setDesc("选择文件夹时最多送几篇；超出的笔记会在运行过程里标明「已跳过」。")
-    .addText((text) =>
-      text.setValue(String(settings.aiContextMaxFiles)).onChange((value) => {
-        const count = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(count)) save({ aiContextMaxFiles: Math.max(1, Math.min(200, count)) });
-      }),
-    );
-
-  new Setting(containerEl)
-    .setName("上下文：总字数上限")
-    .setDesc("一次请求最多带多少字的笔记内容；超出时先截断单篇，再跳过后面的笔记。")
-    .addText((text) =>
-      text.setValue(String(settings.aiContextMaxChars)).onChange((value) => {
-        const count = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(count)) save({ aiContextMaxChars: Math.max(1_000, Math.min(400_000, count)) });
-      }),
-    );
-
-  new Setting(containerEl)
-    .setName("上下文：单篇上限")
-    .setDesc("每篇笔记最多发送多少字。")
-    .addText((text) =>
-      text.setValue(String(settings.aiContextPerFileChars)).onChange((value) => {
-        const count = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(count)) save({ aiContextPerFileChars: Math.max(200, Math.min(200_000, count)) });
-      }),
-    );
-
-  new Setting(containerEl)
-    .setName("保留最近几次运行记录")
-    .setDesc("运行过程只保留在内存里，不写文件。上限 50。")
-    .addText((text) =>
-      text.setValue(String(settings.aiTraceKeepRuns)).onChange((value) => {
-        const count = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(count)) save({ aiTraceKeepRuns: Math.max(1, Math.min(50, count)) });
-      }),
-    );
-}
 
 
 export class FlashcardsSettingTab extends PluginSettingTab {
@@ -180,6 +48,209 @@ export class FlashcardsSettingTab extends PluginSettingTab {
       .addButton((button) =>
         button.setButtonText("打开卡片中心").onClick(() => {
           void this.plugin.activateStudyView();
+        }),
+      );
+
+    new Setting(containerEl).setName("手机 / 平板复习（局域网）").setHeading();
+    new Setting(containerEl)
+      .setName("打开手机复习页面")
+      .setDesc(
+        "在电脑上启动一个只对同一 Wi-Fi 开放的页面。手机或平板用浏览器打开它会显示的地址，" +
+          "输入 6 位配对码后就能复习闪卡、勾选任务；评分和勾选会直接写回这台电脑上的数据。" +
+          "不需要安装 App，也不经过互联网。",
+      )
+      .addButton((button) =>
+        button.setButtonText("打开配对页面").setCta().onClick(() => {
+          void this.plugin.openLanPairing();
+        }),
+      );
+    if (Platform.isDesktop) {
+      new Setting(containerEl)
+        .setName("打开 Obsidian 时自动启动")
+        .setDesc("关掉后，只有运行命令「打开手机复习页面」才会启动局域网服务。")
+        .addToggle((toggle) =>
+          toggle.setValue(readAutoStart(this.app)).onChange((value) => {
+            writeAutoStart(this.app, value);
+          }),
+        );
+      new Setting(containerEl)
+        .setName("重置配对")
+        .setDesc("换一个新的访问令牌和配对码。已经配对的手机需要重新输入配对码。")
+        .addButton((button) =>
+          button.setWarning().setButtonText("重置").onClick(() => {
+            void this.plugin.resetLanPairing();
+          }),
+        );
+    } else {
+      new Setting(containerEl)
+        .setName("当前设备不支持启动服务")
+        .setDesc("手机复习页面需要电脑版 Obsidian 作为服务端；手机端只负责用浏览器访问。");
+    }
+
+    // The model configuration, right below the LAN section because the phone page
+    // is the reason it exists: the assistant used to require installing a second
+    // plugin, which is a step nobody takes from a phone.
+    new Setting(containerEl).setName("AI 助手（本插件自带）").setHeading();
+    containerEl.createDiv({
+      cls: "setting-item-description",
+      text:
+        "填上就能用，不必再装别的插件；留空则回退到「AI Host」（sfc-ai）。" +
+        "密钥只写进这台电脑的插件数据里，手机页面不会拿到它——手机只把题目文字发到本机。",
+    });
+    {
+      const current = providerById(settings.aiProvider);
+      const providerSetting = new Setting(containerEl)
+        .setName("服务商")
+        .setDesc(current?.hint ?? "选一个服务商，或选「自定义」自己填地址。");
+      providerSetting.addDropdown((dropdown) => {
+        for (const group of AI_PROVIDER_GROUPS) {
+          for (const preset of group.providers) dropdown.addOption(preset.id, preset.label);
+        }
+        dropdown.addOption("custom", "自定义（OpenAI 兼容 / 中转）");
+        return dropdown.setValue(settings.aiProvider).onChange((value) => {
+          const preset = providerById(value);
+          store.updateSettings({
+            aiProvider: value,
+            // The stamp is what lets `readAiSettings` tell this provider's saved
+            // address from the previous one's leftover; switching without it is
+            // how "DeepSeek 官方 API" ends up pointed at a local port.
+            aiStoredFor: value,
+            aiBaseUrl: preset?.id === "custom" ? settings.aiBaseUrl : "",
+            aiModel: preset?.id === "custom" ? settings.aiModel : "",
+            aiProtocol: preset?.id === "custom" ? settings.aiProtocol : "",
+            aiAuthHeader: preset?.auth === "custom" ? (preset.header ?? "") : "",
+            aiAuthPrefix: preset?.auth === "custom" ? (preset.prefix ?? "") : "",
+          });
+          this.display();
+        });
+      });
+    }
+    new Setting(containerEl)
+      .setName("API Key")
+      .setDesc(
+        settings.aiApiKey
+          ? "已保存一份密钥。留空不改；要换或清掉，直接在下面输入或点右边的按钮。"
+          : "在这家服务商的控制台申请后粘贴进来。留空表示不使用本插件自带的模型。",
+      )
+      .addText((text) =>
+        text.setPlaceholder(settings.aiApiKey ? "已保存，输入可替换" : "sk-…").onChange((value) => {
+          const trimmed = value.trim();
+          if (trimmed) store.updateSettings({ aiApiKey: trimmed });
+        }),
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon("trash")
+          .setTooltip("清掉已保存的密钥")
+          .onClick(() => {
+            store.updateSettings({ aiApiKey: "" });
+            this.display();
+          }),
+      );
+    new Setting(containerEl)
+      .setName("端点地址")
+      .setDesc("留空就用服务商自己的地址；只有「自定义」和中转站才需要填。")
+      .addText((text) =>
+        text
+          .setPlaceholder(providerById(settings.aiProvider)?.baseUrl || "留空用默认地址")
+          .setValue(settings.aiBaseUrl)
+          .onChange((value) => store.updateSettings({ aiBaseUrl: value.trim() })),
+      );
+    new Setting(containerEl)
+      .setName("模型")
+      .setDesc("留空就用服务商的默认模型。")
+      .addText((text) =>
+        text
+          .setPlaceholder(providerById(settings.aiProvider)?.model || "deepseek-flash")
+          .setValue(settings.aiModel)
+          .onChange((value) => store.updateSettings({ aiModel: value.trim() })),
+      );
+    new Setting(containerEl)
+      .setName("超时（秒）")
+      .setDesc("一次请求最多等多久。网络慢可以调大。")
+      .addText((text) =>
+        text.setValue(String(Math.round(settings.aiTimeoutMs / 1000))).onChange((value) => {
+          const parsed = Number.parseInt(value, 10);
+          if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 600) {
+            store.updateSettings({ aiTimeoutMs: parsed * 1000 });
+          }
+        }),
+      );
+    new Setting(containerEl)
+      .setName("试一下")
+      .setDesc("发一条最短的请求，确认地址、模型和密钥都对得上。")
+      .addButton((button) =>
+        button.setButtonText("测试连接").onClick(async () => {
+          const own = ownAiBackend(store.settings);
+          if (!own.ok) {
+            new Notice(own.problems.join(" ") || "还没有配置模型。", 8000);
+            return;
+          }
+          button.setDisabled(true);
+          button.setButtonText("请求中…");
+          try {
+            const reply = await own.backend.complete({
+              messages: [{ role: "user", text: "回复两个字：可用" }],
+              maxTokens: 32,
+            });
+            new Notice("连接正常：" + (reply.text.trim() || "(空回复)"), 8000);
+          } catch (error) {
+            new Notice("请求失败：" + (error instanceof Error ? error.message : String(error)), 12000);
+          } finally {
+            button.setDisabled(false);
+            button.setButtonText("测试连接");
+          }
+        }),
+      );
+
+    new Setting(containerEl).setName("闯关模式（可选）").setHeading();
+    new Setting(containerEl)
+      .setName("开启认知域")
+      .setDesc(
+        "把复习进度显示成一张会散雾的知识地图：节点稳定度、可得性、每日远征与质量型成就。" +
+          "关掉后复习面板与以前完全一样，已有的复习进度不受影响。",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(settings.gameMode).onChange((value) => {
+          store.updateSettings({ gameMode: value });
+          this.plugin.refreshGameSurfaces();
+        }),
+      );
+    new Setting(containerEl)
+      .setName("复习时显示读数")
+      .setDesc("在复习面板顶部显示今日远征、节点稳定度与可得性、本段留存率与本次巩固量。")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.gameHud).onChange((value) => {
+          store.updateSettings({ gameHud: value });
+          this.plugin.refreshGameSurfaces();
+        }),
+      );
+    new Setting(containerEl)
+      .setName("界面动效")
+      .setDesc(
+        "地图节点、趋势图表与成就卡的入场/生长动画。跟随系统时，系统开启「减少动态」就不播放；" +
+          "如果系统全局关了动画，这里选「始终开启」仍然能看到动效。",
+      )
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("system", "跟随系统")
+          .addOption("on", "始终开启")
+          .addOption("off", "关闭")
+          .setValue(settings.motion)
+          .onChange((value) => {
+            store.updateSettings({ motion: value === "on" || value === "off" ? value : "system" });
+            this.plugin.refreshGameSurfaces();
+          }),
+      );
+    new Setting(containerEl)
+      .setName("每日目标题量")
+      .setDesc("一天答多少张算达标（远征与日进度用这个数）。")
+      .addText((text) =>
+        text.setValue(String(settings.dailyGoalCards)).onChange((value) => {
+          const parsed = Number.parseInt(value, 10);
+          if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 500) {
+            store.updateSettings({ dailyGoalCards: parsed });
+          }
         }),
       );
 
@@ -529,6 +600,133 @@ export class FlashcardsSettingTab extends PluginSettingTab {
         }),
       );
 
+    new Setting(containerEl).setName("复盘与诊断").setHeading();
+
+    new Setting(containerEl)
+      .setName("默认看多久")
+      .setDesc("诊断页和复盘笔记默认统计最近多少天。页面上随时可以切换。")
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption("7d", "近 7 天")
+          .addOption("14d", "近 14 天")
+          .addOption("30d", "近 30 天")
+          .addOption("all", "全部");
+        dropdown.setValue(settings.reviewPreset).onChange((value) => {
+          store.updateSettings({ reviewPreset: value as FlashcardSettings["reviewPreset"] });
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("掌握度及格线")
+      .setDesc("训练组的掌握度达到这个分数才算过关。低于它的组会在诊断页标出来。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(0, 100, 5)
+          .setValue(settings.reviewPassLine)
+          .setDynamicTooltip()
+          .onChange((value) => store.updateSettings({ reviewPassLine: value })),
+      );
+
+    new Setting(containerEl)
+      .setName("判定等级所需样本")
+      .setDesc("一个训练组至少要有这么多次作答，才允许它显示等级；否则一律显示「样本不足」。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(1, 50, 1)
+          .setValue(settings.reviewMinSample)
+          .setDynamicTooltip()
+          .onChange((value) => store.updateSettings({ reviewMinSample: value })),
+      );
+
+    new Setting(containerEl)
+      .setName("答错后记录错因")
+      .setDesc("答错时先选一个错因码（知识缺口 / 方法选错 / 计算错 / 读题错 / 超时），诊断才能定位到具体训练组。")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.reviewCollectReason).onChange((value) => {
+          store.updateSettings({ reviewCollectReason: value });
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("复盘笔记目录")
+      .setDesc("生成的周复盘写进这个文件夹。留空则用 13天冲刺/_复盘。")
+      .addText((text) =>
+        text
+          .setPlaceholder("13天冲刺/_复盘")
+          .setValue(settings.reviewFolder)
+          .onChange((value) => {
+            store.updateSettings({ reviewFolder: value.trim() });
+          }),
+      );
+
+    new Setting(containerEl).setName("朗读").setHeading();
+
+    new Setting(containerEl)
+      .setName("自动读题")
+      .setDesc("卡片一出现就自动朗读题目。适合闭着眼睛听题的场景；平时建议关掉，免得每张卡都开口。")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.speechAutoPlay).onChange((value) => store.updateSettings({ speechAutoPlay: value })),
+      );
+
+    new Setting(containerEl)
+      .setName("自动读答案")
+      .setDesc("判完一张卡后自动朗读答案与解析，接着进入下一张。配合自动读题就是一个完整的「听题」循环。")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.speechAutoAnswer).onChange((value) => store.updateSettings({ speechAutoAnswer: value })),
+      );
+
+    new Setting(containerEl)
+      .setName("用哪个声音")
+      .setDesc(
+        "「AI Host」用 DeepSeek 的语音，音质更好但需要 Key 和网络；" +
+          "「系统语音」用 Windows 自带的中文语音，离线免费；" +
+          "「自动」优先 AI Host，没装或没配 Key 时自动退回系统语音。",
+      )
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption("auto", "自动")
+          .addOption("host", "AI Host（DeepSeek）")
+          .addOption("local", "系统语音（离线）");
+        dropdown.setValue(settings.speechEngine).onChange((value) => {
+          store.updateSettings({
+            speechEngine: value === "host" || value === "local" ? value : "auto",
+          });
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("DeepSeek 声音")
+      .setDesc("只在使用 AI Host 朗读时生效。语种按文字自动判断。")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("stella", "stella（女声）").addOption("tide", "tide（男声）");
+        dropdown.setValue(settings.speechVoice).onChange((value) => {
+          store.updateSettings({ speechVoice: value === "tide" ? "tide" : "stella" });
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("语音缓存目录")
+      .setDesc("合成过的音频按内容存到这里，重复听同一张卡不再计费。留空表示不缓存。")
+      .addText((text) =>
+        text
+          .setPlaceholder("13天冲刺/_语音")
+          .setValue(settings.speechCacheFolder)
+          .onChange((value) => {
+            store.updateSettings({ speechCacheFolder: value.trim() });
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("每次朗读的字数")
+      .setDesc("长卡会按句子切成多段依次播放。字数越小请求越多，但每段更容易听懂、失败也只丢一段。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(120, 2000, 60)
+          .setValue(settings.speechMaxChars)
+          .setDynamicTooltip()
+          .onChange((value) => store.updateSettings({ speechMaxChars: value })),
+      );
+
     new Setting(containerEl).setName("判卷").setHeading();
 
     new Setting(containerEl)
@@ -671,15 +869,175 @@ export class FlashcardsSettingTab extends PluginSettingTab {
           .onChange((value) => store.updateSettings({ shortRequiredPointFloor: value })),
       );
 
-    new Setting(containerEl).setName("AI 制卡").setHeading();
-
-    const gate = hostGate(this.app);
+    new Setting(containerEl).setName("DSH Agent（本地 ACP）").setHeading();
     new Setting(containerEl)
-      .setName("模型与密钥")
-      .setDesc(gate.ok ? "由 AI Host 提供；本插件不再保存 API Key。" : gate.message)
-      .addButton((button) => button.setButtonText(gate.ok ? "打开 AI 聊天" : "查看说明").onClick(() => openHostEntry(this.app)));
+      .setName("启用 DSH Agent")
+      .setDesc(
+        "打开后，卡片中心会多一个 DSH 聊天面板：它启动本机的 dsh --profile acp，" +
+          "按你的 DSH 模型与技能对话，工具调用、权限确认与用量都会显示出来。" +
+          "插件本身仍不发网络请求；是 DSH 子进程按它自己的配置联网。",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(settings.dshEnabled).onChange((value) => {
+          store.updateSettings({ dshEnabled: value });
+          this.display();
+        }),
+      );
 
-    renderCardSettings(containerEl, (patch) => void store.updateSettings(patch), settings);
+    new Setting(containerEl)
+      .setName("dsh 命令")
+      .setDesc("留空表示使用 PATH 里的 dsh。也可以填绝对路径，例如 D:\\Tools\\dsh\\dsh.cmd。")
+      .addText((text) =>
+        text.setValue(settings.dshCli).onChange((value) => void store.updateSettings({ dshCli: value.trim() })),
+      );
+
+    new Setting(containerEl)
+      .setName("DSH_HOME")
+      .setDesc("留空表示 $DSH_HOME 或 ~/.dsh。用于定位 DSH 的 skills、会话与凭据。")
+      .addText((text) =>
+        text.setValue(settings.dshHome).onChange((value) => void store.updateSettings({ dshHome: value.trim() })),
+      );
+
+    new Setting(containerEl)
+      .setName("工作目录")
+      .setDesc("ACP 会话的 cwd。留空表示当前 vault 根目录；工作区 .dsh/skills 会从这里加载。")
+      .addText((text) =>
+        text.setValue(settings.dshCwd).onChange((value) => void store.updateSettings({ dshCwd: value.trim() })),
+      );
+
+    new Setting(containerEl)
+      .setName("默认模型")
+      .setDesc("留空表示用 ACP 返回的第一个模型；聊天头部仍可切换。值就是 ACP 选项的 currentValue。")
+      .addText((text) =>
+        text.setValue(settings.dshModel).onChange((value) => void store.updateSettings({ dshModel: value.trim() })),
+      );
+
+
+    new Setting(containerEl)
+      .setName("默认推理挡位")
+      .setDesc("新对话的推理挡位；聊天输入框右下角的模型位仍可单独切换。")
+      .addDropdown((dropdown) => {
+        for (const [value, label] of [["off", "关闭"], ["low", "低"], ["high", "高"], ["max", "最高"]] as const) {
+          dropdown.addOption(value, label);
+        }
+        dropdown.setValue(settings.dshReasoning).onChange((value) => void store.updateSettings({ dshReasoning: value }));
+      });
+
+    new Setting(containerEl)
+      .setName("DSH 权限策略")
+      .setDesc("本插件对 ACP 权限请求的本地策略：仅可查看 / 工作区内修改 / 完全权限；不是 ACP 原生权限模式。")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("read-only", "仅可查看");
+        dropdown.addOption("workspace-write", "工作区内修改");
+        dropdown.addOption("danger-full-access", "完全权限");
+        dropdown.setValue(settings.dshPermissionMode).onChange((value) => void store.updateSettings({ dshPermissionMode: value === "read-only" || value === "danger-full-access" ? value : "workspace-write" }));
+      });
+
+    new Setting(containerEl)
+      .setName("语音输入")
+      .setDesc("使用 Windows 本机 SAPI 识别中文/英文，只把识别出的文字发进输入框；不把音频发给模型，也不联网。")
+      .addToggle((toggle) => toggle.setValue(settings.voiceInputEnabled).onChange((value) => void store.updateSettings({ voiceInputEnabled: value })));
+    new Setting(containerEl)
+      .setName("语音语言")
+      .setDesc("选择本机识别器语言；需要系统已安装对应语音识别。")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("zh-CN", "中文（zh-CN）");
+        dropdown.addOption("en-US", "English (en-US)");
+        dropdown.setValue(settings.voiceLanguage).onChange((value) => void store.updateSettings({ voiceLanguage: value }));
+      });
+
+    new Setting(containerEl)
+      .setName("本地记忆")
+      .setDesc("每轮注入 USER.md 与 MEMORY.md，并按问题召回长期事实。记忆只是资料，当前指令优先。")
+      .addToggle((toggle) => toggle.setValue(settings.memoryEnabled).onChange((value) => void store.updateSettings({ memoryEnabled: value })));
+    new Setting(containerEl)
+      .setName("记忆召回条数")
+      .setDesc("每轮最多召回多少条长期事实。")
+      .addSlider((slider) => slider.setLimits(1, 10, 1).setValue(settings.memoryRecallLimit).setDynamicTooltip().onChange((value) => void store.updateSettings({ memoryRecallLimit: value })));
+
+    new Setting(containerEl)
+      .setName("日历周起始")
+      .setDesc("主页月历以周一或周日开头。")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("1", "周一");
+        dropdown.addOption("0", "周日");
+        dropdown.setValue(String(settings.calendarWeekStart)).onChange((value) => void store.updateSettings({ calendarWeekStart: value === "0" ? 0 : 1 }));
+      });
+    new Setting(containerEl)
+      .setName("任务计划上限")
+      .setDesc("Agent 一次 stageTasks 最多暂存多少条任务。")
+      .addSlider((slider) => slider.setLimits(1, 30, 1).setValue(settings.taskPlanMaxItems).setDynamicTooltip().onChange((value) => void store.updateSettings({ taskPlanMaxItems: value })));
+
+    new Setting(containerEl)
+      .setName("MCP servers（JSON）")
+      .setDesc("传给 ACP session/new 的 mcpServers 数组。留空为 []；格式见 ACP 的 McpServer。")
+      .addTextArea((area) => {
+        area.inputEl.rows = 3;
+        area
+          .setValue(settings.dshMcpServers)
+          .onChange((value) => void store.updateSettings({ dshMcpServers: value }));
+      });
+
+    new Setting(containerEl)
+      .setName("额外 DSH patch")
+      .setDesc("可选：一个 cordis patch 文件路径，启动 ACP 时用 --patch 叠加。用于追加 headless 兼容的 bundle/MCP。")
+      .addText((text) =>
+        text.setValue(settings.dshExtraPatch).onChange((value) => void store.updateSettings({ dshExtraPatch: value.trim() })),
+      );
+
+    new Setting(containerEl)
+      .setName("单轮超时（分钟）")
+      .setDesc("0 表示不设超时；超时后聊天会停止并 kill 进程树。")
+      .addText((text) =>
+        text.setValue(String(settings.dshTimeoutMinutes)).onChange((value) => {
+          const parsed = Number.parseInt(value.trim(), 10);
+          if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 240) {
+            void store.updateSettings({ dshTimeoutMinutes: parsed });
+          }
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("检测 DSH")
+      .setDesc("运行 dsh --version，检查命令是否可用。不会调用模型。")
+      .addButton((button) => {
+        button.setButtonText("检测").onClick(async () => {
+          const adapter = this.app.vault.adapter;
+          const root = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "";
+          const command = resolveDshCommand(store.settings.dshCli);
+          const cwd = resolveDshCwd(root, store.settings.dshCwd);
+          const check = await checkDsh(command, cwd || root || ".");
+          if (!check.ok) new Notice("DSH 检测失败：" + check.error, 8000);
+          else new Notice("DSH " + check.version + (check.warning ? "\n" + check.warning : ""), 8000);
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Obsidian CLI 命令")
+      .setDesc(
+        "Agent 用它读取笔记/文件夹/整库内容，并调用 Obsidian 插件命令（obsidian eval）。" +
+          "留空或填 obsidian；需要先在 Obsidian 设置中安装官方 CLI。",
+      )
+      .addText((text) =>
+        text.setValue(settings.obsidianCli).onChange((value) => void store.updateSettings({ obsidianCli: value.trim() || "obsidian" })),
+      );
+
+    new Setting(containerEl)
+      .setName("闪卡 Agent 技能")
+      .setDesc("把当前 API 版本和制卡/计划约定写到工作区 .dsh/skills/flashcards/SKILL.md，供 DSH 自动加载。")
+      .addButton((button) => {
+        button.setButtonText("安装 / 更新").onClick(async () => {
+          const result = await ensureAgentSkill(this.plugin, { force: true });
+          new Notice(
+            result === "skipped"
+              ? "请先启用 DSH Agent 并同意本地进程。"
+              : result === "failed"
+                ? "写入技能失败。"
+                : "已安装 / 更新 .dsh/skills/flashcards/SKILL.md。",
+            8000,
+          );
+        });
+      });
 
     new Setting(containerEl).setName("诊断").setHeading();
 

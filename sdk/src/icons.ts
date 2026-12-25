@@ -91,6 +91,18 @@ export const FALLBACK_ICONS: readonly FallbackIcon[] = [
     preferred: ["gallery-vertical-end", "layers"],
     svg: `<g><path fill="currentColor" d="M8 2h11a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 5v15a2 2 0 0 0 2 2h11"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M10 8h7M10 12h7"/></g>`,
   },
+  {
+    /**
+     * The quest map's entry point.
+     *
+     * A trophy, filled rather than stroked for the same reason the card stack is:
+     * at ribbon size a thin outline disappears between its neighbours. Registered
+     * under our own name so a Lucide rename cannot leave the button blank.
+     */
+    name: "sfc-quest",
+    preferred: ["trophy", "award", "medal"],
+    svg: '<g><path fill="currentColor" d="M8 3h8a1 1 0 0 1 1 1v4a5 5 0 0 1-10 0V4a1 1 0 0 1 1-1Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 21h8M12 17v4M7 6H5a2 2 0 0 0 0 4h2M17 6h2a2 2 0 0 1 0 4h-2"/></g>',
+  },
 ];
 
 /** Obsidian's icon box is 100 units; Lucide draws on 24. */

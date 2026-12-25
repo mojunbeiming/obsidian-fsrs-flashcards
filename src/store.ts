@@ -24,6 +24,7 @@ import {
   type FsShim,
 } from "../sdk/src/persist";
 import type { Card, CardList, LinkState, QueueEdits, ReviewEntry } from "../sdk/src/types";
+import { isReasonCode, type ReasonEntry } from "../sdk/src/reasons";
 import { randomId } from "../sdk/src/ids";
 import {
   DEFAULT_SETTINGS,
@@ -33,7 +34,7 @@ import {
   type FlashcardSettings,
 } from "./settings";
 import { trailingCorrect } from "./wrong";
-import { addCards, moveCard, newCardList, normalizeListName, pruneList, removeCards } from "./cardLists";
+import { addCards, moveCard, moveCardTo, newCardList, normalizeListName, pruneList, removeCards, reorderManual } from "./cardLists";
 import { retargetDeck } from "./deckTree";
 
 /** The key a block is indexed under. NUL cannot occur in a path. */
@@ -101,6 +102,7 @@ export class FlashcardStore {
   private cards = new Map<string, Card>();
   private reviewList: ReviewEntry[] = [];
   private reviewsById = new Set<string>();
+  private reasonList: ReasonEntry[] = [];
   private cardListList: CardList[] = [];
   private queueEditValue: QueueEdits | null = null;
   /** Set when the list file needs writing on the next flush. */
@@ -190,6 +192,10 @@ export class FlashcardStore {
       const total = rawLines.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
       report.skippedReviewLines = Math.max(0, total - parsed.length);
     }
+
+    this.reasonList = readLines<ReasonEntry>(this.fs, this.reasonsPath).filter(
+      (entry) => entry && typeof entry.reviewId === "string" && isReasonCode(entry.code),
+    );
 
     this.loadCardLists(report);
     this.checkExternalChange();
@@ -979,6 +985,29 @@ export class FlashcardStore {
     return this.reviewList;
   }
 
+  /** Wrong-answer reason labels, oldest first. Append-only, one per answer. */
+  get reasons(): ReasonEntry[] {
+    return this.reasonList;
+  }
+
+  get reasonsPath(): string {
+    return this.path("reasons.jsonl");
+  }
+
+  /**
+   * Record why an answer went wrong.
+   *
+   * Kept out of reviews.jsonl on purpose: a reason may be added minutes after
+   * the answer, and the review log is rewritten by undo. A separate
+   * append-only file keeps both operations cheap and keeps the review record a
+   * pure record of what the scheduler did.
+   */
+  recordReason(entry: ReasonEntry): void {
+    if (!isReasonCode(entry.code)) return;
+    this.reasonList.push(entry);
+    appendRecord(this.fs, this.reasonsPath, entry);
+  }
+
   /** Ids of cards answered on a given civil day (undone entries excluded). */
   answeredOn(day: string): Set<string> {
     const ids = new Set<string>();
@@ -1032,7 +1061,7 @@ export class FlashcardStore {
 
   updateCardList(
     id: string,
-    patch: Partial<Pick<CardList, "name" | "order" | "scope" | "practice">>,
+    patch: Partial<Pick<CardList, "name" | "order" | "scope" | "practice" | "pinned" | "cardIds">>,
     now: string,
   ): CardList | null {
     const list = this.cardListList.find((entry) => entry.id === id);
@@ -1041,6 +1070,8 @@ export class FlashcardStore {
     if (patch.order !== undefined) list.order = patch.order;
     if (patch.scope !== undefined) list.scope = patch.scope;
     if (patch.practice !== undefined) list.practice = patch.practice;
+    if (patch.pinned !== undefined) list.pinned = patch.pinned;
+    if (patch.cardIds !== undefined) list.cardIds = [...patch.cardIds];
     list.updatedAt = now;
     this.markCardLists();
     return { ...list, cardIds: [...list.cardIds] };
@@ -1079,6 +1110,48 @@ export class FlashcardStore {
     Object.assign(list, next);
     this.markCardLists();
     return { ...list, cardIds: [...list.cardIds] };
+  }
+
+  /**
+   * Move one card to a final index, by id rather than by position.
+   *
+   * A drag knows which card it picked up, not which index that card was at when
+   * the finger went down -- the list can have been re-read in between -- so the
+   * id is the stable handle. A manual drag also implies manual order, which is
+   * what stops a due/random list from ignoring the drop on its next play.
+   */
+  moveCardInListTo(id: string, cardId: string, toIndex: number, now: string): CardList | null {
+    const list = this.cardListList.find((entry) => entry.id === id);
+    if (!list) return null;
+    const moved = moveCardTo(list, cardId, toIndex, now);
+    Object.assign(list, reorderManual(moved, now));
+    this.markCardLists();
+    return { ...list, cardIds: [...list.cardIds] };
+  }
+
+  /**
+   * Reorder the lists themselves; ids that no longer exist are skipped and any
+   * list the caller did not mention keeps its relative place at the end.
+   *
+   * The stored order of `cardLists.lists` is the display order, so this is a
+   * whole-array rewrite rather than a new field: a second source of truth would
+   * have to be reconciled by every reader.
+   */
+  reorderCardLists(ids: string[]): CardList[] {
+    const remaining = new Map(this.cardListList.map((list) => [list.id, list]));
+    const ordered: CardList[] = [];
+    for (const id of ids) {
+      const list = remaining.get(id);
+      if (!list) continue;
+      remaining.delete(id);
+      ordered.push(list);
+    }
+    for (const list of this.cardListList) {
+      if (remaining.delete(list.id)) ordered.push(list);
+    }
+    this.cardListList = ordered;
+    this.markCardLists();
+    return this.cardLists;
   }
 
   setQueueEdits(edits: QueueEdits | null): void {
@@ -1128,6 +1201,7 @@ export class FlashcardStore {
           order: raw.order === "due" || raw.order === "random" ? raw.order : "manual",
           scope: raw.scope === "due" ? "due" : "all",
           practice: raw.practice === true,
+          pinned: raw.pinned === true,
           createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
           updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
         });

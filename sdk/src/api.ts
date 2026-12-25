@@ -60,6 +60,23 @@ export const CHECKIN_API_VERSION = 2;
  */
 export const AI_HOST_API_VERSION = 2;
 
+/**
+ * The todo plugin's own contract version.
+ *
+ * This is a **provider** version, like `API_VERSION`: the todo plugin publishes it, and a
+ * reader states the minimum it needs. It is deliberately not folded into `API_VERSION`
+ * because the two answer different questions -- "which cross-plugin activity contract do I
+ * implement" versus "which todo surface can I call" -- and because the check-in plugin reads
+ * todo data through `CHECKIN_API_VERSION`, which must not move just because a method was
+ * added here.
+ *
+ * v3 adds `taskGroups()`, `calendar()`, `addTask()`, `toggleTask()` and `openCalendar()`.
+ * Every one is a new method: the v2 surface (`openTodos`, `addTodo`, `focusTodo`,
+ * `activity`, `goals`) keeps its old signature and behaviour, so a reader that asks for
+ * v2 still gets a usable object.
+ */
+export const TODO_API_VERSION = 3;
+
 /** Where each plugin registers itself. Ids are stable; the display names change. */
 export const PLUGIN_IDS = {
   flashcards: "sfc-flashcards",
@@ -283,6 +300,128 @@ export interface FlashcardsApi extends VersionedApi {
   cardIdFor(path: string, text: string, blockId?: string | null): string | null;
 }
 
+/**
+ * The five task priorities a line can carry, highest first.
+ *
+ * The todo plugin's parser uses the same five symbols as the Tasks plugin
+ * (`🔺 ⏫ 🔼 🔽 ⏬`). `null` is "no priority", which is a different statement from
+ * "the lowest priority": the first means nothing was said, the second means the
+ * user said this is the least urgent.
+ */
+export type TodoPriority = "highest" | "high" | "medium" | "low" | "lowest";
+
+/** Which date field placed a task on a calendar day. */
+export type TodoCalendarMark = "start" | "scheduled" | "due";
+
+/**
+ * One task, flattened for another plugin.
+ *
+ * The id is the same opaque key `addTodo` has always returned: hand it back to
+ * `toggleTask`/`focusTodo` and this plugin finds the line again. Everything else is
+ * the line's own fields, already parsed.
+ */
+export interface TodoTaskSummary {
+  id: string;
+  description: string;
+  /** `📅`, `YYYY-MM-DD`, or null. */
+  due: string | null;
+  /** `⏳`, or null. */
+  scheduled: string | null;
+  /** `🛫`, or null. */
+  start: string | null;
+  priority: TodoPriority | null;
+  /** The text after `🔁`, kept verbatim -- an unreadable rule is still the user's rule. */
+  recurrence: string | null;
+  /** The `🎯` count a goal or habit is measured against, or null. */
+  target: number | null;
+  tags: string[];
+  /** The checkbox says done (`x`). */
+  done: boolean;
+  /**
+   * The line carries a `✅` for today.
+   *
+   * Separate from `done` because a recurring task is never done in the checkbox
+   * sense: ticking it rolls the same line forward, leaves the box open and stamps
+   * today. Without this field a caller cannot tell "finished today" from "open".
+   */
+  doneToday: boolean;
+  /** The checkbox says cancelled (`-`), which is not the same as done. */
+  cancelled: boolean;
+  /** Vault-relative path of the note the line is in. */
+  file: string;
+  /** Zero-based line number inside `file`, matching Obsidian's editor positions. */
+  line: number;
+  /** How deep the line is in the Markdown outline; 0 for a top-level task. */
+  depth: number;
+  /** Id of the parent row, from indentation or an explicit `` link, or null. */
+  parentId: string | null;
+}
+
+/**
+ * The todo pane's five standing groups, in the pane's own order.
+ *
+ * A row appears in exactly one group, and the group is decided by the same
+ * `groupTodos` call the pane uses -- so a caller reading this sees the list the
+ * user sees, not a second interpretation of the same lines.
+ */
+export interface TodoTaskGroups {
+  overdue: TodoTaskSummary[];
+  today: TodoTaskSummary[];
+  upcoming: TodoTaskSummary[];
+  later: TodoTaskSummary[];
+  done: TodoTaskSummary[];
+}
+
+/**
+ * One task on one calendar day.
+ *
+ * `virtual` is the calendar's central distinction: a real date field is a solid
+ * entry, a day a recurrence rule places the task on is dashed. A day both name is
+ * solid -- the rule did not invent it, the user did.
+ */
+export interface TodoCalendarEntry {
+  task: TodoTaskSummary;
+  /** `YYYY-MM-DD`. */
+  day: string;
+  /** True when only the recurrence rule placed the task on this day. */
+  virtual: boolean;
+  /** Which date fields name this day, in start/scheduled/due order. Empty for a virtual entry. */
+  marks: TodoCalendarMark[];
+}
+
+/**
+ * What `addTask` accepts.
+ *
+ * `description` is the only required field. Every other field omitted -- or passed
+ * as `null` -- writes nothing, so a caller that only knows a title cannot
+ * accidentally invent a due date. `due` additionally accepts the relative words
+ * `addTodo` understands (`today`, `tomorrow`, `下周`, …), because a caller should
+ * not have to own a date library to say "tomorrow".
+ *
+ * `note` and `linkedDeckId` cannot live on a task line, so they are stored beside
+ * the note in this plugin's own data, keyed by the id `addTask` returns.
+ */
+export interface TodoTaskSpec {
+  description: string;
+  due?: string | null;
+  scheduled?: string | null;
+  start?: string | null;
+  priority?: TodoPriority | null;
+  /** A rule as written after `🔁`; unknown rules are preserved verbatim. */
+  recurrence?: string | null;
+  target?: number | null;
+  /** Written as `#tag` beside the description. */
+  tags?: string[];
+  /** Free-form note kept off the line. */
+  note?: string;
+  /** A flashcard deck id, when `sfc-flashcards` is installed. */
+  linkedDeckId?: string | null;
+  /** Note to write into; the plugin's configured inbox when omitted. */
+  path?: string;
+  /** Heading to file the line under; the plugin's configured heading when omitted. */
+  heading?: string;
+}
+
 export interface TodoApi extends VersionedApi {
   openTodos(): Promise<void>;
   /**
@@ -311,6 +450,53 @@ export interface TodoApi extends VersionedApi {
   activity(range: { start: string; end: string }): Promise<DayActivitySummary[]>;
   /** Recurring tasks, which are what a per-goal heat grid is drawn for. */
   goals(): Promise<GoalSummary[]>;
+
+  // -- v3: the task/calendar surface ---------------------------------------
+  //
+  // All five are additions. A version-2 reader above is unaffected, which is why
+  // `API_VERSION` does not move when this object is published as `TODO_API_VERSION`.
+
+  /**
+   * The task list as the pane groups it: overdue, today, upcoming, later, done.
+   *
+   * Grouping happens here rather than in the caller because the buckets are a
+   * product decision already written down and tested in `todos.ts`; a second
+   * implementation in another bundle would eventually disagree with the pane.
+   */
+  taskGroups(): Promise<TodoTaskGroups>;
+  /**
+   * Every task that belongs on a day in `[start, end]`, inclusive.
+   *
+   * One row can appear several times (a daily habit), and a recurrence the plugin
+   * cannot read contributes no virtual entries -- its own date fields still appear
+   * as solid ones. A cancelled task is left out; a done one is kept.
+   */
+  calendar(range: { start: string; end: string }): Promise<TodoCalendarEntry[]>;
+  /**
+   * Create a task through the same write path as the pane.
+   *
+   * `id` is empty when the write failed (the notice the user sees comes from the
+   * plugin); `path` is the note it was written to, or empty on failure. Side data
+   * from `spec.note`/`spec.linkedDeckId` is stored after the line lands, keyed by
+   * the returned id.
+   */
+  addTask(spec: TodoTaskSpec): Promise<{ id: string; path: string }>;
+  /**
+   * Tick or untick one task by its id.
+   *
+   * Completing a recurring task rolls the same line forward rather than marking
+   * it done, exactly as the pane does; `ok` says the click landed, not that the
+   * task is now finished. A task that is no longer in the vault is a refusal
+   * (`ok: false`) with the reason, never a silent success.
+   */
+  toggleTask(id: string): Promise<{ ok: boolean; message?: string }>;
+  /**
+   * Open the 日历 tab, optionally on one day.
+   *
+   * Resolves once the pane has been revealed. An invalid `day` opens the calendar
+   * on today's position instead of failing the call.
+   */
+  openCalendar(day?: string): Promise<void>;
 }
 
 export interface CheckinApi extends VersionedApi {

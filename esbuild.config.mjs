@@ -21,10 +21,19 @@
 import esbuild from "esbuild";
 import process from "process";
 import { builtinModules } from "node:module";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import clientBundle from "./scripts/client-bundle.cjs";
 
 const watch = process.argv.includes("--watch");
 const production = process.argv.includes("--production");
 const nodeBuiltins = [...builtinModules, ...builtinModules.map((name) => `node:${name}`)];
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const manifest = JSON.parse(fs.readFileSync(path.join(HERE, "manifest.json"), "utf8"));
+// The five browser files become part of main.js. Fail before bundling if the
+// client was not built, is stale-sized or missing a required file.
+const embeddedClient = clientBundle.buildEmbeddedClientPayload(path.join(HERE, "client"), manifest.version);
 
 const options = {
   entryPoints: ["src/main.ts"],
@@ -36,6 +45,7 @@ const options = {
   sourcemap: production ? false : "inline",
   minify: production,
   treeShaking: true,
+  define: { __SFC_EMBEDDED_CLIENT_PAYLOAD__: JSON.stringify(embeddedClient) },
   logLevel: "info",
   external: [
     "obsidian",

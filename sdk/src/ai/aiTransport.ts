@@ -53,6 +53,15 @@ export interface AiHttpRequest {
   method: "GET" | "POST";
   headers: Record<string, string>;
   body?: string;
+  /**
+   * The caller wants the body as bytes, not text.
+   *
+   * This is a request-time flag rather than a response method because a carrier
+   * has to decide *before* the response arrives: XHR only exposes a binary body
+   * when `responseType` was set at open time, and setting it makes
+   * `responseText` throw. One request, one body shape.
+   */
+  binary?: boolean;
 }
 
 export interface AiHttpResponse {
@@ -74,6 +83,8 @@ export interface AiFetchedResponse {
   headers: Record<string, string>;
   /** Read the whole body as text. Call this *or* `stream`, once. */
   text(): Promise<string>;
+  /** Read the whole body as bytes. Only valid for a `binary` request. */
+  bytes(): Promise<ArrayBuffer>;
   stream(): AsyncIterable<string>;
 }
 
@@ -92,8 +103,16 @@ export interface AiTransportCallOptions {
   timeoutMs?: number;
 }
 
+export interface AiBinaryResponse {
+  status: number;
+  headers: Record<string, string>;
+  data: ArrayBuffer;
+}
+
 export interface AiTransport {
   send(request: AiHttpRequest, options?: AiTransportCallOptions): Promise<AiHttpResponse>;
+  /** Fetch a body that is audio/image bytes rather than JSON or SSE. */
+  binary(request: AiHttpRequest, options?: AiTransportCallOptions): Promise<AiBinaryResponse>;
   stream(request: AiHttpRequest, options?: AiTransportCallOptions): Promise<AiStreamResponse>;
 }
 
@@ -139,6 +158,19 @@ export function createAiTransport(options: { fetchFn?: AiTransportFetch; mobile?
         const fetched = await fetchFn(request, budget.signal);
         const text = await fetched.text();
         return { status: fetched.status, headers: fetched.headers, text };
+      } catch (error) {
+        throw mapTransportError(error, budget, request.url);
+      } finally {
+        budget.dispose();
+      }
+    },
+
+    async binary(request, callOptions = {}) {
+      const budget = createBudget(request.url, callOptions);
+      try {
+        const fetched = await fetchFn({ ...request, binary: true }, budget.signal);
+        const data = await fetched.bytes();
+        return { status: fetched.status, headers: fetched.headers, data };
       } catch (error) {
         throw mapTransportError(error, budget, request.url);
       } finally {
@@ -230,6 +262,7 @@ export const nodeAiTransportFetch: AiTransportFetch = async (request, signal) =>
             status: response.statusCode ?? 0,
             headers: normalizeNodeHeaders(response.headers),
             text: () => collectText(response).finally(finish),
+            bytes: () => collectBytes(response).finally(finish),
             stream: () => iterateText(response),
           });
         },
@@ -271,6 +304,25 @@ function collectText(response: import("node:http").IncomingMessage): Promise<str
       text += chunk;
     });
     response.on("end", () => resolve(text));
+    response.on("error", reject);
+  });
+}
+
+/** Read a Node response to bytes. No decoding: an audio body is not text. */
+function collectBytes(response: import("node:http").IncomingMessage): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    response.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+    response.on("end", () => {
+      const joined = Buffer.concat(chunks);
+      // A fresh ArrayBuffer, not the pool's slice: the pool is reused, and
+      // handing its memory to a caller that keeps the audio would corrupt it.
+      const copy = new ArrayBuffer(joined.byteLength);
+      new Uint8Array(copy).set(joined);
+      resolve(copy);
+    });
     response.on("error", reject);
   });
 }
@@ -485,6 +537,9 @@ export interface XhrLike {
   readyState: number;
   status: number;
   responseText: string;
+  /** Set only for a binary request; the WebView provides it. */
+  responseType?: string;
+  response?: unknown;
   // `unknown` on purpose: the real XMLHttpRequest handlers take an Event, and
   // this file only assigns to them, so naming a signature would make the WebView
   // object fail structural compatibility.
@@ -550,6 +605,7 @@ export function createXhrTransportFetch(makeXhr: XhrFactory): AiTransportFetch {
       signal.addEventListener("abort", onSignalAbort, { once: true });
 
       xhr.open(request.method, request.url, true);
+      if (request.binary) xhr.responseType = "arraybuffer";
       for (const [name, value] of Object.entries(request.headers)) {
         try {
           xhr.setRequestHeader(name, value);
@@ -569,10 +625,16 @@ export function createXhrTransportFetch(makeXhr: XhrFactory): AiTransportFetch {
               if (failure) throw failure instanceof Error ? failure : new AiTransportError("network", `请求 ${request.url} 失败。`, { url: request.url });
               return xhr.responseText ?? "";
             },
+            bytes: async () => {
+              await waitDone();
+              if (failure) throw failure instanceof Error ? failure : new AiTransportError("network", `请求 ${request.url} 失败。`, { url: request.url });
+              const value = xhr.response;
+              return value instanceof ArrayBuffer ? value : new ArrayBuffer(0);
+            },
             stream: () => readChunks(),
           });
         }
-        if (xhr.readyState === 3 || xhr.readyState === 4) push();
+        if (!request.binary && (xhr.readyState === 3 || xhr.readyState === 4)) push();
         if (xhr.readyState === 4) finish(null);
       };
       xhr.onerror = () => finish(new AiTransportError("network", `请求 ${request.url} 失败：网络不可达。`, { url: request.url }));

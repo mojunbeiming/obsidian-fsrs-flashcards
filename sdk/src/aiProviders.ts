@@ -116,6 +116,19 @@ export interface AiProviderPreset {
   /** Whether the model takes image input, for the card extractor's sanity check. */
   supportsImages: boolean;
   /**
+   * The text-to-speech endpoint, when the provider has one.
+   *
+   * Kept off the capability list because a capability is a boolean the chat UI
+   * renders, while speech is a second API with its own path, voices and formats.
+   * The path is relative to the same `/v1` rule as chat, so a provider whose
+   * base already ends in `/v1` does not get a doubled segment.
+   */
+  speech?: {
+    path: string;
+    voices: readonly string[];
+    formats: readonly string[];
+  };
+  /**
    * Which optional behaviours this preset can support.
    *
    * Capability is about the *preset's* protocol surface, not any one model: a
@@ -172,6 +185,7 @@ export const AI_API_PROVIDERS: readonly AiProviderPreset[] = [
     needsKey: true,
     supportsImages: true,
     capabilities: ["stream", "tools", "vision", "reasoning", "json"],
+    speech: { path: "/tools/tts", voices: ["stella", "tide"], formats: ["wav", "pcm"] },
   },
   {
     id: "openai",

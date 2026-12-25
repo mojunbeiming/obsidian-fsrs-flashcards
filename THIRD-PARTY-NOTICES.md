@@ -63,3 +63,19 @@ design references. No source code from them is included in this project.
 - [Anki](https://apps.ankiweb.net/) (AGPL-3.0)  learning steps, queue ordering and card-centred review.
 - [Obsidian Tasks](https://github.com/obsidian-tasks-group/obsidian-tasks) (MIT)  task-line conventions and query vocabulary.
 - [Obsidian Spaced Repetition](https://github.com/st3v3nmw/obsidian-spaced-repetition) (MIT)  a reference point for note-based review workflows.
+
+## DeepSeek Harness composer UI  MIT License
+
+The composer chrome in `plugins/flashcards/src/dsh/ui/vendor/` is vendored from
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), MIT License,
+Copyright (c) 2026 DeepSeek.
+
+- `packages/client/ui-conversation/src/client/skeleton/InputBar.module.css`
+- `packages/client/ui-model-selection/src/client/ModelSelect.module.css`
+- `packages/client/ui-permission-presets/src/client/PermissionSelect.module.css`
+
+Only CSS-module class prefixes are rewritten by `tools/build-dsh-ui-css.mjs`;
+declarations and dimensions are upstream. The MIT permission notice above
+applies to this material as well.
+
+Source: https://github.com/deepseek-ai/deepseek-harness

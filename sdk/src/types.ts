@@ -40,6 +40,13 @@ export interface Card {
   clozeOrd?: number;
   /** First field preview, for list views. Only a cache; safe to recompute. */
   preview?: string;
+  /**
+   * Seconds this card is meant to take, parsed from the `⏱Ns｜` prefix the
+   * study index writes into the question. Absent means "no target", and every
+   * speed-based number treats that as unknown rather than as zero -- a missing
+   * goal must never turn a fast answer into a perfect one.
+   */
+  targetSeconds?: number;
   addedAt?: string;
 
   // -- v0.2 ---------------------------------------------------------------
@@ -225,6 +232,8 @@ export interface CardList {
   scope: "due" | "all";
   /** Practice mode: answers are logged, but FSRS is not updated. */
   practice: boolean;
+  /** Pinned lists sort first on the lists page. Absent on older files. */
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -269,6 +278,15 @@ export interface ReviewEntry {
   scheduledDays: number;
   elapsedDays: number;
   durationMs: number;
+  /**
+   * The card's target time at the moment of this answer, copied in rather than
+   * looked up later: the target lives on the card and can be edited, and a
+   * speed score that silently re-measures old answers against a new goal is a
+   * history that no longer explains its own numbers.
+   */
+  targetMs?: number;
+  /** The answer took over 1.2x the target. Derived at write time for the same reason. */
+  overtime?: boolean;
   /** ISO-8601 UTC instant of the answer. */
   reviewedAt: string;
   /** Civil day in the user's own time zone. */
@@ -315,6 +333,15 @@ export interface ReviewEntry {
   practice?: boolean;
   /** Key points the user ticked, for essay cards. Never affects the rating. */
   keyPointsHit?: number;
+  /**
+   * Recorded on a phone while the vault was closed and replayed later.
+   *
+   * The timestamp is the one that matters -- `reviewedAt` is when the person
+   * actually answered, not when the sync landed -- but the flag makes the
+   * provenance visible in the history instead of hiding a replay as a live
+   * review.
+   */
+  offline?: true;
 }
 
 export type Priority = 0 | 1 | 2 | 3;

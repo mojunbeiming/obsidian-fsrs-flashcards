@@ -43,6 +43,8 @@ export const AI_EXTRACT_KINDS: QuestionKind[] = [
   "essay",
 ];
 
+export type MotionSetting = "system" | "on" | "off";
+
 export interface FlashcardSettings {
   /** Start the study pane with this deck only; empty means every deck. */
   deckFilter: string;
@@ -127,6 +129,26 @@ export interface FlashcardSettings {
    * someone with six plugins down there is entitled to say no.
    */
   statusBar: boolean;
+  /**
+   * Opt-in game mode: the quest map, the HUD, XP and achievements.
+   *
+   * Off by default and deliberately so. The review pane is the product; the game
+   * is a mode a user enters, and a plugin that changes what studying looks like
+   * without being asked is the kind of surprise that gets uninstalled.
+   */
+  gameMode: boolean;
+  /** Draw the in-session readouts (expedition, availability, retention, delta) while reviewing. */
+  gameHud: boolean;
+  /**
+   * Interface motion: follow the system, force it on, or turn it off.
+   *
+   * "system" respects prefers-reduced-motion. "on" exists because Windows and
+   * some Linux desktops disable animation globally, which would otherwise make
+   * the map and chart motion impossible to see through no fault of the plugin.
+   */
+  motion: MotionSetting;
+  /** Answers per day that count as the daily goal. */
+  dailyGoalCards: number;
   /**
    * How today's new cards are ordered.
    *
@@ -243,12 +265,86 @@ export interface FlashcardSettings {
   aiExplanationParts: string[];
   /** What the AI studio opens with. Text needs nothing installed. */
   aiDefaultSource: "text" | "selection" | "folder" | "image";
-  /** Vault context budget: files, total characters, characters per file. */
-  aiContextMaxFiles: number;
-  aiContextMaxChars: number;
-  aiContextPerFileChars: number;
-  /** Finished runs kept in memory for the process panel. */
-  aiTraceKeepRuns: number;
+  /**
+   * The AI configuration this plugin owns.
+   *
+   * These were removed when model calls went through the AI Host, and are back
+   * because requiring a second plugin to paste a key was the reason nobody used
+   * the assistant on the phone: the host's settings live on a desktop pane the
+   * user is not looking at. The host path still works -- it is tried only when
+   * these are empty -- so an existing install keeps its key where it was.
+   *
+   * The names are the SDK's `AI_SETTING_KEYS` verbatim: `aiSettingsFrom` reads
+   * them by these keys, so renaming one here silently produces "not configured".
+   */
+  aiProvider: string;
+  /** The provider the stored address and model belong to; see `AiConfig.storedFor`. */
+  aiStoredFor: string;
+  aiBaseUrl: string;
+  aiProtocol: string;
+  aiModel: string;
+  aiApiKey: string;
+  aiAuthHeader: string;
+  aiAuthPrefix: string;
+  aiTimeoutMs: number;
+
+  // -- DSH Agent (v0.6) --------------------------------------------------
+  /** Master switch for the local DSH ACP chat. Off by default. */
+  dshEnabled: boolean;
+  /** The `dsh` command; empty means "dsh" from PATH. */
+  dshCli: string;
+  /** DSH home; empty means $DSH_HOME or ~/.dsh. */
+  dshHome: string;
+  /** Working directory for ACP sessions; empty means the vault root. */
+  dshCwd: string;
+  /** Preferred ACP model option; empty means the profile default. */
+  dshModel: string;
+  /** Reasoning effort for new conversations: off, low, high or max. */
+  dshReasoning: string;
+  /** Local UI policy for ACP permission prompts. */
+  dshPermissionMode: "read-only" | "workspace-write" | "danger-full-access";
+  /** Optional JSON array of ACP MCP servers. */
+  dshMcpServers: string;
+  /** Optional extra DSH profile patch passed with --patch. */
+  dshExtraPatch: string;
+  /** Per-turn timeout in minutes; 0 means no timeout. */
+  dshTimeoutMinutes: number;
+  /** When the user first consented to running a local process. */
+  dshConsentAt: string;
+  /** The official Obsidian CLI command used for vault/plugin operations. */
+  obsidianCli: string;
+  /** Local voice input via Windows SAPI. */
+  voiceInputEnabled: boolean;
+  voiceLanguage: string;
+  /** Monday-first calendar in the home workbench. */
+  calendarWeekStart: 0 | 1;
+  /** Maximum items one agent task plan may stage. */
+  taskPlanMaxItems: number;
+  /** Local memory injection. */
+  memoryEnabled: boolean;
+  memoryRecallLimit: number;
+  /** How far back the diagnosis page looks by default. */
+  reviewPreset: "7d" | "14d" | "30d" | "all";
+  /** Mastery score a skill node must reach to count as passing. */
+  reviewPassLine: number;
+  /** Answers a node needs before it is allowed to claim a level. */
+  reviewMinSample: number;
+  /** Ask for a reason code after a wrong answer. */
+  reviewCollectReason: boolean;
+  /** Folder the generated review notes go into. */
+  reviewFolder: string;
+  /** Which DeepSeek voice reads cards aloud. */
+  speechVoice: "stella" | "tide";
+  /** Where the audio comes from: the AI Host, Windows' own voice, or whichever works. */
+  speechEngine: "auto" | "host" | "local";
+  /** Read the question automatically when a card appears. */
+  speechAutoPlay: boolean;
+  /** Read the answer out loud once the card is graded. */
+  speechAutoAnswer: boolean;
+  /** Vault folder for generated audio; empty means "do not keep a copy". */
+  speechCacheFolder: string;
+  /** Characters per speech request, below the API's own limit. */
+  speechMaxChars: number;
 }
 
 /** The sections an explanation may contain, in the order they are written. */
@@ -285,6 +381,10 @@ export const DEFAULT_SETTINGS: FlashcardSettings = {
   treeDeckOrder: "cards-first",
   mediaPlacement: "folder",
   statusBar: true,
+  gameMode: false,
+  gameHud: true,
+  motion: "system",
+  dailyGoalCards: 30,
   newCardOrder: "created",
   reviewCardOrder: "relative-overdueness",
   blankEasyRatio: 1,
@@ -306,10 +406,46 @@ export const DEFAULT_SETTINGS: FlashcardSettings = {
   aiGenerateExplanation: false,
   aiExplanationParts: ["解析", "要点"],
   aiDefaultSource: "text",
-  aiContextMaxFiles: 30,
-  aiContextMaxChars: 40_000,
-  aiContextPerFileChars: 8_000,
-  aiTraceKeepRuns: 10,
+  // Empty address, model and credential: `readAiSettings` fills the first two
+  // from the chosen provider's preset, so pasting a key is the whole setup.
+  aiProvider: "deepseek",
+  aiStoredFor: "deepseek",
+  aiBaseUrl: "",
+  aiProtocol: "",
+  aiModel: "",
+  aiApiKey: "",
+  aiAuthHeader: "",
+  aiAuthPrefix: "",
+  aiTimeoutMs: 120_000,
+  dshEnabled: false,
+  dshCli: "",
+  dshHome: "",
+  dshCwd: "",
+  dshModel: "",
+  dshReasoning: "high",
+  dshPermissionMode: "workspace-write",
+  dshMcpServers: "[]",
+  dshExtraPatch: "",
+  dshTimeoutMinutes: 30,
+  dshConsentAt: "",
+  obsidianCli: "obsidian",
+  voiceInputEnabled: true,
+  voiceLanguage: "zh-CN",
+  calendarWeekStart: 1,
+  taskPlanMaxItems: 12,
+  memoryEnabled: true,
+  memoryRecallLimit: 5,
+  reviewPreset: "7d",
+  reviewPassLine: 60,
+  reviewMinSample: 5,
+  reviewCollectReason: true,
+  reviewFolder: "13天冲刺/_复盘",
+  speechVoice: "stella",
+  speechEngine: "auto",
+  speechAutoPlay: false,
+  speechAutoAnswer: false,
+  speechCacheFolder: "13天冲刺/_语音",
+  speechMaxChars: 600,
 };
 
 /** Everything persisted for this plugin, in one file. */
@@ -410,6 +546,13 @@ export function mergeSettings(stored: unknown): FlashcardSettings {
     treeDeckOrder: pick("treeDeckOrder"),
     mediaPlacement: pick("mediaPlacement"),
     statusBar: pick("statusBar"),
+    gameMode: pick("gameMode"),
+    gameHud: pick("gameHud"),
+    // Default to the system preference: a reduced-motion user should not get
+    // the map's animations because they never opened this setting. An explicit
+    // "on"/"off" is preserved; a missing or unrecognised value means "system".
+    motion: raw.motion === "on" || raw.motion === "off" ? raw.motion : "system",
+    dailyGoalCards: clampNumber(raw.dailyGoalCards, 5, 500, DEFAULT_SETTINGS.dailyGoalCards),
     newCardOrder: pick("newCardOrder"),
     reviewCardOrder: pick("reviewCardOrder"),
     blankEasyRatio: blankRatio.easy,
@@ -437,10 +580,57 @@ export function mergeSettings(stored: unknown): FlashcardSettings {
     aiGenerateExplanation: raw.aiGenerateExplanation === true,
     aiExplanationParts: asExplanationParts(raw.aiExplanationParts, DEFAULT_SETTINGS.aiExplanationParts),
     aiDefaultSource: asSource(raw.aiDefaultSource),
-    aiContextMaxFiles: clampNumber(raw.aiContextMaxFiles, 1, 200, DEFAULT_SETTINGS.aiContextMaxFiles),
-    aiContextMaxChars: clampNumber(raw.aiContextMaxChars, 1_000, 400_000, DEFAULT_SETTINGS.aiContextMaxChars),
-    aiContextPerFileChars: clampNumber(raw.aiContextPerFileChars, 200, 200_000, DEFAULT_SETTINGS.aiContextPerFileChars),
-    aiTraceKeepRuns: clampNumber(raw.aiTraceKeepRuns, 1, 50, DEFAULT_SETTINGS.aiTraceKeepRuns),
+    // The model configuration this plugin owns. Trimmed and length-capped like
+    // every other free-text field: a pasted key with a trailing newline fails
+    // authentication for a reason nobody can see in the UI.
+    aiProvider: typeof raw.aiProvider === "string" && raw.aiProvider.trim() ? raw.aiProvider.trim().slice(0, 40) : DEFAULT_SETTINGS.aiProvider,
+    aiStoredFor: typeof raw.aiStoredFor === "string" ? raw.aiStoredFor.trim().slice(0, 40) : DEFAULT_SETTINGS.aiStoredFor,
+    aiBaseUrl: typeof raw.aiBaseUrl === "string" ? raw.aiBaseUrl.trim().slice(0, 500) : DEFAULT_SETTINGS.aiBaseUrl,
+    aiProtocol: typeof raw.aiProtocol === "string" ? raw.aiProtocol.trim().slice(0, 20) : DEFAULT_SETTINGS.aiProtocol,
+    aiModel: typeof raw.aiModel === "string" ? raw.aiModel.trim().slice(0, 200) : DEFAULT_SETTINGS.aiModel,
+    aiApiKey: typeof raw.aiApiKey === "string" ? raw.aiApiKey.trim().slice(0, 500) : DEFAULT_SETTINGS.aiApiKey,
+    aiAuthHeader: typeof raw.aiAuthHeader === "string" ? raw.aiAuthHeader.trim().slice(0, 80) : DEFAULT_SETTINGS.aiAuthHeader,
+    aiAuthPrefix: typeof raw.aiAuthPrefix === "string" ? raw.aiAuthPrefix.slice(0, 40) : DEFAULT_SETTINGS.aiAuthPrefix,
+    aiTimeoutMs: clampNumber(raw.aiTimeoutMs, 5_000, 600_000, DEFAULT_SETTINGS.aiTimeoutMs),
+    // The DSH block. Every field is normalized here so a hand-edited data.json
+    // cannot put a non-string where a command or path belongs.
+    dshEnabled: raw.dshEnabled === true,
+    dshCli: typeof raw.dshCli === "string" ? raw.dshCli.trim().slice(0, 500) : DEFAULT_SETTINGS.dshCli,
+    dshHome: typeof raw.dshHome === "string" ? raw.dshHome.trim().slice(0, 500) : DEFAULT_SETTINGS.dshHome,
+    dshCwd: typeof raw.dshCwd === "string" ? raw.dshCwd.trim().slice(0, 500) : DEFAULT_SETTINGS.dshCwd,
+    dshModel: typeof raw.dshModel === "string" ? raw.dshModel.trim().slice(0, 200) : DEFAULT_SETTINGS.dshModel,
+    dshReasoning: ["off", "low", "high", "max"].includes(String(raw.dshReasoning)) ? String(raw.dshReasoning) : DEFAULT_SETTINGS.dshReasoning,
+    dshPermissionMode: raw.dshPermissionMode === "read-only" || raw.dshPermissionMode === "danger-full-access" ? raw.dshPermissionMode : "workspace-write",
+    dshMcpServers: typeof raw.dshMcpServers === "string" ? raw.dshMcpServers.slice(0, 20_000) : DEFAULT_SETTINGS.dshMcpServers,
+    dshExtraPatch: typeof raw.dshExtraPatch === "string" ? raw.dshExtraPatch.trim().slice(0, 500) : DEFAULT_SETTINGS.dshExtraPatch,
+    dshTimeoutMinutes: clampNumber(raw.dshTimeoutMinutes, 0, 240, DEFAULT_SETTINGS.dshTimeoutMinutes),
+    dshConsentAt: typeof raw.dshConsentAt === "string" ? raw.dshConsentAt.slice(0, 40) : DEFAULT_SETTINGS.dshConsentAt,
+    obsidianCli: typeof raw.obsidianCli === "string" ? raw.obsidianCli.trim().slice(0, 500) : DEFAULT_SETTINGS.obsidianCli,
+    voiceInputEnabled: raw.voiceInputEnabled !== false,
+    voiceLanguage: raw.voiceLanguage === "en-US" ? "en-US" : "zh-CN",
+    calendarWeekStart: raw.calendarWeekStart === 0 ? 0 : 1,
+    taskPlanMaxItems: clampNumber(raw.taskPlanMaxItems, 1, 30, DEFAULT_SETTINGS.taskPlanMaxItems),
+    memoryEnabled: raw.memoryEnabled !== false,
+    memoryRecallLimit: clampNumber(raw.memoryRecallLimit, 1, 10, DEFAULT_SETTINGS.memoryRecallLimit),
+    reviewPreset:
+      raw.reviewPreset === "14d" || raw.reviewPreset === "30d" || raw.reviewPreset === "all"
+        ? raw.reviewPreset
+        : "7d",
+    reviewPassLine: clampNumber(raw.reviewPassLine, 0, 100, DEFAULT_SETTINGS.reviewPassLine),
+    reviewMinSample: clampNumber(raw.reviewMinSample, 1, 50, DEFAULT_SETTINGS.reviewMinSample),
+    reviewCollectReason: raw.reviewCollectReason !== false,
+    reviewFolder:
+      typeof raw.reviewFolder === "string" && raw.reviewFolder.trim()
+        ? raw.reviewFolder.trim()
+        : DEFAULT_SETTINGS.reviewFolder,
+    speechVoice: raw.speechVoice === "tide" ? "tide" : "stella",
+    speechEngine:
+      raw.speechEngine === "host" || raw.speechEngine === "local" ? raw.speechEngine : "auto",
+    speechAutoPlay: raw.speechAutoPlay === true,
+    speechAutoAnswer: raw.speechAutoAnswer === true,
+    speechCacheFolder:
+      typeof raw.speechCacheFolder === "string" ? raw.speechCacheFolder.trim() : DEFAULT_SETTINGS.speechCacheFolder,
+    speechMaxChars: clampNumber(raw.speechMaxChars, 120, 2000, DEFAULT_SETTINGS.speechMaxChars),
   };
 }
 

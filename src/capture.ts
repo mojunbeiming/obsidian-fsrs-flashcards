@@ -163,21 +163,28 @@ export interface Recording {
   seconds: number;
 }
 
+/** A finished recording, before it has been filed as an attachment. */
+export interface RecordedAudio {
+  blob: Blob;
+  mimeType: string;
+  seconds: number;
+}
+
 /**
  * Record from the microphone until stopped, the limit is reached, or cancelled.
  *
+ * This is the capture half on its own, with no vault and no attachment: callers
+ * that only need the bytes (desktop voice transcription, for example) get a
+ * blob instead of a note they did not ask for. `recordAudio` below is the old
+ * whole job -- record, then file the result.
+ *
  * `onTick` receives the elapsed seconds so the caller can show a timer; the
- * promise resolves with the saved attachment, or null when nothing was captured.
+ * promise resolves with the recording, or null when nothing was captured.
  */
-export async function recordAudio(
-  app: App,
-  options: {
-    sourcePath: string;
-    onTick?: (seconds: number) => void;
-    signal?: AbortSignal;
-    media?: MediaTarget;
-  },
-): Promise<Recording | null> {
+export async function recordAudioBlob(options: {
+  onTick?: (seconds: number) => void;
+  signal?: AbortSignal;
+}): Promise<RecordedAudio | null> {
   const media = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
   if (!media?.getUserMedia) {
     throw new Error("这个环境不支持录音（拿不到麦克风接口）。可以用「插入音频」选择已有文件。");
@@ -239,19 +246,40 @@ export async function recordAudio(
     const seconds = Math.max(0, Math.round((Date.now() - started) / 1000));
     const blob = new Blob(chunks, { type: mimeType });
     if (!blob.size) return null;
-
-    const name = options.media
-      ? mediaFileName(options.media.label, extensionForMime(mimeType))
-      : attachmentName("录音", extensionForMime(mimeType));
-    const path = await saveAttachment(app, name, await blob.arrayBuffer(), options.sourcePath, options.media);
-    const markdown = embedMarkdown(path);
-    if (!markdown) throw new Error(`录音已保存为 ${path}，但文件名无法嵌入。`);
-    return { path, markdown, seconds };
+    return { blob, mimeType, seconds };
   } finally {
     // Always release the device: a stream left open keeps the recording
     // indicator on, which is indistinguishable from a plugin that never stopped.
     for (const track of stream.getTracks()) track.stop();
   }
+}
+
+/**
+ * Record from the microphone and file the result as an attachment.
+ *
+ * Keeping this as a thin wrapper means the microphone, the limit timer and the
+ * blob assembly live in exactly one place; the two callers cannot drift into
+ * two slightly different definitions of "when does a recording stop".
+ */
+export async function recordAudio(
+  app: App,
+  options: {
+    sourcePath: string;
+    onTick?: (seconds: number) => void;
+    signal?: AbortSignal;
+    media?: MediaTarget;
+  },
+): Promise<Recording | null> {
+  const recorded = await recordAudioBlob({ onTick: options.onTick, signal: options.signal });
+  if (!recorded) return null;
+
+  const name = options.media
+    ? mediaFileName(options.media.label, extensionForMime(recorded.mimeType))
+    : attachmentName("录音", extensionForMime(recorded.mimeType));
+  const path = await saveAttachment(app, name, await recorded.blob.arrayBuffer(), options.sourcePath, options.media);
+  const markdown = embedMarkdown(path);
+  if (!markdown) throw new Error(`录音已保存为 ${path}，但文件名无法嵌入。`);
+  return { path, markdown, seconds: recorded.seconds };
 }
 
 /** Where an exported index goes when the setting is blank. */

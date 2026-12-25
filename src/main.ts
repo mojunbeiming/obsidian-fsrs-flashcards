@@ -14,32 +14,46 @@
  * that file), and an explicit user-requested rescan (full, authoritative).
  */
 
-import { Editor, Notice, Platform, Plugin, TFile, WorkspaceLeaf, addIcon } from "obsidian";
+import { Editor, MarkdownView, Notice, Platform, Plugin, TFile, WorkspaceLeaf, addIcon } from "obsidian";
 import { createVaultFs } from "../sdk/src/vaultFs";
 import type { FsShim } from "../sdk/src/persist";
-import { API_VERSION, PLUGIN_IDS, getApi, publishApi, unpublishApi } from "../sdk/src/api";
+import { PLUGIN_IDS, publishApi, unpublishApi } from "../sdk/src/api";
 import { iconName, registerFallbackIcons } from "../sdk/src/icons";
+import { SpeechService } from "./speech";
 import { confirmAction } from "../sdk/src/uiDialogs";
 import { Scheduler, type Rating, type ReviewOutcome } from "../sdk/src/fsrs";
 import { buildQueue } from "../sdk/src/queue";
 import { dayOfInstant } from "../sdk/src/clock";
+import type { PeriodPreset } from "../sdk/src/period";
+import { buildReviewContext, reviewMarkdown, writeReviewNote } from "./reviewReport";
 import { streakFrom } from "../sdk/src/heat";
 import { cardId, randomId } from "../sdk/src/ids";
 import { normalizeDeckName } from "./vault";
 import { DEFAULT_INBOX_PATH } from "./settings";
 import { FlashcardStore, blockKey } from "./store";
+import { DraftStore } from "./aiDrafts";
+import { TaskDraftStore } from "./taskDrafts";
+import { DraftInboxModal } from "./draftInboxModal";
+import { TaskDraftInboxModal } from "./taskDraftInbox";
+import { PlanStore } from "./planStore";
 import { ensureDir, nodeFs } from "./obsidianFs";
 import { legacyPluginDir, migrateLegacyData, resolvePluginDir } from "./pluginDir";
 import { scanFile, type VaultFile } from "./vault";
 import { ScanQueue } from "./scanQueue";
 import { looksLikeCardSource, parseCards } from "./cards";
 import { StudyView, VIEW_TYPE_STUDY } from "./studyView";
-import { AiStudioView, VIEW_TYPE_AI_STUDIO } from "./aiStudioView";
-import { AiStudioPanel } from "./aiStudioPanel";
-import type { AiRunSnapshot } from "../sdk/src/aiTrace";
+import { DshChatView, DSH_CHAT_VIEW_TYPE } from "./dshChatView";
+import { ensureAgentSkill } from "./agentSkillInstall";
+import { importLatestAgentResult } from "./flashcardAgent";
+import { installPluginApi, uninstallPluginApi } from "./pluginApi";
 import { BlockCardsModal } from "./blockCards";
 import { FlashcardsSettingTab } from "./settingsTab";
 import { buildApi } from "./api";
+import { disposeTip } from "./chartTip";
+import { GameRuntime } from "./gameRuntime";
+import { QuestView, VIEW_TYPE_QUEST } from "./gameView";
+import { DomainEditorModal } from "./domainEditor";
+import { AchievementEditorModal } from "./achievementEditor";
 import { parseReviewParams, summarizeReviews } from "./block";
 import { getSides, invalidate } from "./sideCache";
 import { resolveFile } from "./render";
@@ -57,10 +71,16 @@ import {
 import { blankCards, draftToContent, previewOf, validateDraft, type StudioDraft } from "./studio";
 import { dueLabel, dueTooltip } from "./statusBar";
 import { DEFAULT_INDEX_PATH, readIndexNote, writeIndexNote } from "./capture";
-import { flashcardsSkill } from "./aiSkill";
-import type { HostSkillApi } from "./aiBridge";
 import type { NewCardInput } from "../sdk/src/api";
 import type { Card } from "../sdk/src/types";
+import { LanWebServer, lanHosts, readAutoStart } from "./web/lanServer";
+import { ensureTlsMaterial } from "./web/tls";
+import type { StaticAssets } from "./web/httpServer";
+import { LanWebService } from "./web/service";
+import { LanPairModal } from "./web/lanModal";
+import { clientAssetsFromEmbeddedBundle } from "./web/clientBundle";
+
+declare const __SFC_EMBEDDED_CLIENT_PAYLOAD__: string;
 
 /**
  * Debounce for a burst of edits, in ms.
@@ -109,26 +129,31 @@ function vaultBasePath(app: { vault: { adapter: unknown } }): string {
 
 export default class SfcFlashcards extends Plugin {
   store!: FlashcardStore;
+  /** Speech playback; created in onload, after the store exists. */
+  speech!: SpeechService;
   /** The resolved data directory, shown in diagnostics so the real path is never a guess. */
   dataDir = "";
   /** The platform shim the store was built with, reused by diagnostics/imports. */
   dataFs!: FsShim;
+  /** Card drafts staged by the DSH agent, waiting for the user's confirmation. */
+  agentDrafts!: DraftStore;
+  /** Task plans staged by the agent; confirmation writes through TodoApi. */
+  taskDrafts!: TaskDraftStore;
+  /** Persisted study plans, advisory only in this version. */
+  plans!: PlanStore;
+  /** The optional game layer: quests, XP, achievements. Created after the store loads. */
+  game!: GameRuntime;
   /** Where a one-time migration read from, when the old relative path held newer data. */
   legacyDataDir = "";
   /** The status bar item, once `registerStatusBar` has run. */
   private statusBarEl: HTMLElement | null = null;
-  /**
-   * Finished AI runs, newest first.
-   *
-   * Kept on the plugin rather than the workspace view: the view is rebuilt when
-   * its leaf moves or the workspace reloads, and a process panel that forgot
-   * every run on a tab switch would be a panel nobody trusts.
-   */
-  aiRunHistory: AiRunSnapshot[] = [];
+  /** The LAN review server, desktop only; null on mobile and before first start. */
+  lanServer: LanWebServer | null = null;
+  /** The phone-facing API, reusing the same store and scheduler as the desktop pane. */
+  lanService: LanWebService | null = null;
   /** A selection the editor menu handed to the AI workspace before it opened. */
   private pendingAiSelection: { file: string; fromLine: number; toLine: number; toCh: number; quote: string } | null = null;
   /** The floating AI workspace, when one is open. At most one at a time. */
-  private aiStudioPanel: AiStudioPanel | null = null;
   private api = buildApi(this);
   private scanTimer: number | null = null;
   /**
@@ -215,12 +240,36 @@ export default class SfcFlashcards extends Plugin {
       new Notice(`已从旧位置迁移 ${migrated.length} 个文件到 ${dir}（旧文件保留）。`, 15000);
     }
     this.store = new FlashcardStore({ fs: dataFs, dir });
+    this.agentDrafts = new DraftStore(dataFs, dir);
+    this.agentDrafts.load();
+    this.taskDrafts = new TaskDraftStore(dataFs, dir);
+    this.taskDrafts.load();
+    this.plans = new PlanStore(dataFs, dir);
+    this.plans.load();
     const report = this.store.load();
     if (report.corruptBackup) {
       new Notice(
         `已保存的卡片状态读取失败，原文件已保留在 ${report.corruptBackup}。` +
           `现以空集合启动；reviews.jsonl 里的复习历史完好未动。`,
         20000,
+      );
+    }
+    if (report.cardListsCorruptBackup) {
+      new Notice(
+        `卡列表读取失败，原文件已保留在 ${report.cardListsCorruptBackup}；卡片本身不受影响，` +
+          `列表会显示为空。`,
+        15000,
+      );
+    }
+
+    this.speech = new SpeechService(this);
+
+    this.game = new GameRuntime(this);
+    if (this.game.profile.corruptBackup) {
+      new Notice(
+        "闯关数据读取失败，原文件已保留在 " + this.game.profile.corruptBackup +
+          "；成长记录从空开始，卡片与复习记录不受影响。",
+        12000,
       );
     }
 
@@ -246,14 +295,21 @@ export default class SfcFlashcards extends Plugin {
     );
 
     this.registerView(VIEW_TYPE_STUDY, (leaf: WorkspaceLeaf) => new StudyView(leaf, this));
-    this.registerView(VIEW_TYPE_AI_STUDIO, (leaf: WorkspaceLeaf) => new AiStudioView(leaf, this));
+    this.registerView(DSH_CHAT_VIEW_TYPE, (leaf: WorkspaceLeaf) => new DshChatView(leaf, this));
+    this.registerView(VIEW_TYPE_QUEST, (leaf: WorkspaceLeaf) => new QuestView(leaf, this));
+    // Stale domain tabs from earlier builds render empty; drop them on load so
+    // the only entry points are the card-centre tab and a freshly built leaf.
+    this.app.workspace.onLayoutReady(() => {
+      for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_QUEST)) leaf.detach();
+    });
     // Through `iconName` rather than a bare Lucide name: a name that stops
     // resolving leaves the ribbon button in place and draws nothing in it, and
     // an invisible entry point reads as "this plugin has none".
     this.addRibbonIcon(iconName("gallery-vertical-end"), "卡片中心", () =>
       void this.activateStudyView(),
     );
-    this.addRibbonIcon(iconName("sparkles"), "AI 制卡工作台", () => void this.activateAiStudio());
+    this.addRibbonIcon(iconName("bot"), "DSH Agent", () => void this.activateAiStudio());
+    this.addRibbonIcon(iconName("sfc-quest"), "认知域", () => void this.openDomainCenter());
     this.registerCommands();
     this.addSettingTab(new FlashcardsSettingTab(this.app, this));
     this.registerReviewBlock();
@@ -266,16 +322,33 @@ export default class SfcFlashcards extends Plugin {
     publishApi(this.app, PLUGIN_IDS.flashcards, this.api as unknown as { version: number });
     this.register(() => unpublishApi(this.app, PLUGIN_IDS.flashcards));
 
-    // Register the domain skill with the host. `onLayoutReady` is the retry:
-    // plugin load order is not guaranteed, and layout-ready fires after every
-    // enabled plugin has had its `onload`.
-    this.registerHostSkill();
-    this.app.workspace.onLayoutReady(() => this.registerHostSkill());
+    // The local agent reaches the domain through this window object; installing
+    // it early means a skill command that races layout-ready still finds it.
+    installPluginApi(this);
+    this.register(() => uninstallPluginApi(this));
 
     this.registerVaultEvents();
     this.registerThemeSwap();
+    if (Platform.isDesktop) {
+      this.addCommand({
+        id: "sfc-lan-pairing",
+        name: "打开手机复习页面",
+        callback: () => void this.openLanPairing(),
+      });
+      this.addCommand({
+        id: "sfc-lan-reset",
+        name: "重置局域网配对",
+        callback: () => void this.resetLanPairing(),
+      });
+    }
     this.app.workspace.onLayoutReady(() => {
       void this.rescan(true);
+      if (Platform.isDesktop && readAutoStart(this.app)) {
+        void this.startLanServer();
+      }
+      if (this.store.settings.dshEnabled && this.store.settings.dshConsentAt) {
+        void ensureAgentSkill(this);
+      }
     });
   }
 
@@ -316,11 +389,140 @@ export default class SfcFlashcards extends Plugin {
   }
 
   onunload(): void {
+    this.speech?.stop();
     this.descheduleScan();
     // Flush before unregistering anything: the debounced writer holds the last
     // answers, and losing them on a plugin reload would be the most annoying
     // possible bug.
     this.store?.save();
+    // The tooltip controller listens on document.body, which outlives the
+    // plugin; without this a disable/enable cycle leaves a second one running.
+    disposeTip();
+    // The socket must not outlive the plugin: a reload would otherwise leave
+    // the old listener bound, and the next start would pick a different port
+    // with no way to tell which one is live.
+    void this.lanServer?.stop();
+    this.lanServer = null;
+    this.lanService?.dispose();
+    this.lanService = null;
+  }
+
+  // -- LAN review ------------------------------------------------------
+
+  /**
+   * Start the phone-facing server, creating it on first use.
+   *
+   * Desktop only, and deliberately not registered as a setting field: the
+   * port and token are operational state, not study preferences, and putting
+   * them in data.json would mean a settings migration plus a settings tab
+   * control for values nobody should tune by hand.
+   */
+  async startLanServer(): Promise<number | null> {
+    if (!Platform.isDesktop) {
+      new Notice("手机复习页面只能在电脑版 Obsidian 上启动。");
+      return null;
+    }
+    if (!this.lanService) this.lanService = new LanWebService(this);
+    if (!this.lanServer) {
+      this.lanServer = new LanWebServer({
+        api: this.lanService,
+        storage: this.app,
+        token: this.readLanToken(),
+        saveToken: (token) => this.writeLanToken(token),
+        serverName: this.app.vault.getName(),
+        serverVersion: this.manifest.version,
+        staticAssets: this.clientAssets(),
+        tls: await this.ensureLanTls(),
+      });
+    }
+    try {
+      return await this.lanServer.start();
+    } catch (error) {
+      new Notice(error instanceof Error ? error.message : String(error), 12000);
+      return null;
+    }
+  }
+
+  /**
+   * The HTTPS material, generated once and kept beside data.json.
+   *
+   * Undefined when generation fails: the HTTP listener then works exactly as
+   * before, and the only loss is that a phone cannot keep the page after the
+   * laptop closes. Failing the whole server over a certificate would trade a
+   * working feature for a missing bonus.
+   */
+  private async ensureLanTls(): Promise<{ cert: string; key: string; caPem: string } | undefined> {
+    if (!this.dataDir) return undefined;
+    const dir = this.dataDir.replace(/[\\/]+$/, "") + "/";
+    try {
+      const material = await ensureTlsMaterial({
+        read: (name) => Promise.resolve(this.dataFs.readFile(dir + name)),
+        write: (name, text) => {
+          this.dataFs.writeFile(dir + name, text);
+          return Promise.resolve();
+        },
+      }, lanHosts());
+      return { cert: material.certPem, key: material.keyPem, caPem: material.caCertPem };
+    } catch (error) {
+      console.warn("sfc-flashcards: 生成 HTTPS 证书失败，局域网仍可用 HTTP。", error);
+      return undefined;
+    }
+  }
+
+  /**
+   * Where the durable copy of the LAN token lives: beside data.json.
+   *
+   * localStorage alone is not enough. Obsidian only flushes it on a graceful
+   * quit, so a forced close (or a crash) lost the token and the next start
+   * minted a new one -- every paired phone then got 401 and had to pair again.
+   * A file in the plugin's data directory survives that.
+   */
+  private lanTokenPath(): string {
+    return this.dataDir.replace(/[\\/]+$/, "") + "/lan-token.txt";
+  }
+
+  /** The persisted token, when it is present and well-formed. */
+  private readLanToken(): string | undefined {
+    if (!this.dataDir) return undefined;
+    const value = (this.dataFs.readFile(this.lanTokenPath()) ?? "").trim();
+    return /^[0-9a-f]{32,128}$/.test(value) ? value : undefined;
+  }
+
+  /** Persist the token; a failed write still leaves the localStorage copy. */
+  private writeLanToken(token: string): void {
+    if (!this.dataDir) return;
+    try {
+      this.dataFs.writeFile(this.lanTokenPath(), token);
+    } catch {
+      /* the session works either way; only survival across a hard kill is lost */
+    }
+  }
+
+  /**
+   * The phone page's five files, embedded by the build into main.js.
+   *
+   * Community releases carry only main.js, manifest.json and styles.css, so
+   * reading a sibling client/ directory would silently break phone review.
+   * The embedded copy is authoritative: a stale or partial directory left by
+   * an older installation must not pair an old browser bundle with this main.
+   */
+  private clientAssets(): StaticAssets {
+    return clientAssetsFromEmbeddedBundle(__SFC_EMBEDDED_CLIENT_PAYLOAD__);
+  }
+
+  /** The pairing sheet: address, one-time code, reset. */
+  async openLanPairing(): Promise<void> {
+    const port = await this.startLanServer();
+    if (port === null || !this.lanServer) return;
+    new LanPairModal(this.app, this.lanServer, this.app).open();
+  }
+
+  /** New token and code; every already-paired phone must pair again. */
+  async resetLanPairing(): Promise<void> {
+    const port = await this.startLanServer();
+    if (port === null || !this.lanServer) return;
+    this.lanServer.reset();
+    new Notice("已重置局域网配对，所有手机需要重新输入配对码。", 8000);
   }
 
   // -- commands ---------------------------------------------------------
@@ -341,18 +543,139 @@ export default class SfcFlashcards extends Plugin {
       callback: () => void this.activateStudyView(),
     });
     this.addCommand({
+      id: "sfc-open-ai-drafts",
+      name: "打开 AI 草稿收件箱",
+      callback: () => new DraftInboxModal(this.app, this).open(),
+    });
+    this.addCommand({
+      id: "sfc-open-task-drafts",
+      name: "打开 AI 任务草稿箱",
+      callback: () => new TaskDraftInboxModal(this.app, this).open(),
+    });
+    this.addCommand({
+      id: "sfc-import-agent-result",
+      name: "导入 AI 结果（无 CLI 回退）",
+      callback: () => {
+        const report = importLatestAgentResult(this);
+        if (!report) {
+          new Notice("没有找到 agent/out/latest.json。", 6000);
+          return;
+        }
+        const summary =
+          report.kind === "plan"
+            ? report.ok
+              ? "学习计划已保存。"
+              : "计划没有保存：" + report.problems.slice(0, 3).join("；")
+            : "已暂存 " + report.staged + " 张草稿" +
+              (report.rejected.length ? "，拒绝 " + report.rejected.length + " 张：" + report.rejected.slice(0, 2).join("；") : "") +
+              (report.ok ? "。" : "。文件保留，修正后可重试。");
+        new Notice(summary, 10000);
+        if (report.kind === "cards" && report.staged) new DraftInboxModal(this.app, this).open();
+      },
+    });
+    this.addCommand({
+      id: "sfc-install-agent-skill",
+      name: "安装 / 更新 DSH 闪卡技能",
+      callback: async () => {
+        const result = await ensureAgentSkill(this, { force: true });
+        new Notice(
+          result === "skipped"
+            ? "请先在设置中启用 DSH Agent 并同意本地进程。"
+            : result === "failed"
+              ? "写入 .dsh/skills/flashcards/SKILL.md 失败。"
+              : "已安装 / 更新 .dsh/skills/flashcards/SKILL.md。",
+          8000,
+        );
+      },
+    });
+    this.addCommand({
+      id: "sfc-open-quest",
+      name: "打开认知域",
+      callback: () => void this.openDomainCenter(),
+    });
+    this.addCommand({
+      id: "sfc-speak-card",
+      name: "朗读当前卡片的题目",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0]?.view;
+        const ready = view instanceof StudyView && view.canSpeak();
+        if (!ready) return false;
+        if (!checking) (view as StudyView).speakCurrent("question");
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "sfc-speak-answer",
+      name: "朗读当前卡片的答案",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0]?.view;
+        const ready = view instanceof StudyView && view.canSpeak();
+        if (!ready) return false;
+        if (!checking) (view as StudyView).speakCurrent("answer");
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "sfc-warm-speech",
+      name: "为当前训练组生成语音缓存",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0]?.view;
+        const target = view instanceof StudyView ? view.speechWarmTarget() : null;
+        if (!target) return false;
+        if (!checking) void this.warmSpeech(target.label, target.cards);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "sfc-open-diagnose",
+      name: "打开掌握度诊断",
+      callback: () => void this.openDiagnoseCenter(),
+    });
+    this.addCommand({
+      id: "sfc-export-review",
+      name: "导出本期复盘",
+      callback: () => void this.exportReview(),
+    });
+    this.addCommand({
+      id: "sfc-custom-achievements",
+      name: "自定义成就",
+      callback: () => new AchievementEditorModal(this).open(),
+    });
+    this.addCommand({
+      id: "sfc-domain-settings",
+      name: "认知域设置",
+      callback: () => new DomainEditorModal(this).open(),
+    });
+    this.addCommand({
+      id: "sfc-game-reset",
+      name: "重置认知域数据",
+      callback: async () => {
+        const proceed = await confirmAction(this.app, {
+          title: "重置成长数据？",
+          message:
+            "清空解锁记录与远征记录；段位由复习记录重新推导，已达成条件会在下一次作答时重新解锁。" +
+            "卡片、复习记录与调度都不受影响。",
+          cta: "重置",
+        });
+        if (!proceed) return;
+        this.game.reset();
+        this.refreshGameSurfaces();
+        new Notice("成长数据已重置。");
+      },
+    });
+    this.addCommand({
       id: "sfc-open-ai-studio",
-      name: "打开 AI 制卡工作台",
+      name: "打开 DSH Agent",
       callback: () => void this.activateAiStudio(),
     });
     this.addCommand({
       id: "sfc-open-ai-studio-window",
-      name: "在新窗口打开 AI 制卡工作台",
+      name: "在新窗口打开 DSH Agent",
       callback: () => void this.activateAiStudio({ mode: "tab", popout: true }),
     });
     this.addCommand({
       id: "sfc-open-ai-studio-tab",
-      name: "在标签页打开 AI 制卡工作台",
+      name: "在标签页打开 DSH Agent",
       callback: () => void this.activateAiStudio({ mode: "tab" }),
     });
 
@@ -537,7 +860,7 @@ export default class SfcFlashcards extends Plugin {
         // model decides the kind and fills the form instead of the user typing it.
         menu.addItem((item) =>
           item
-            .setTitle("用 AI 制卡（识别选中内容）")
+            .setTitle("打开 DSH Agent（可读选中内容）")
             .setIcon("sparkles")
             .onClick(() => void this.openAiStudioWithSelection(editor)),
         );
@@ -587,74 +910,68 @@ export default class SfcFlashcards extends Plugin {
   }
 
   /**
-   * Open the AI card workspace, in a tab or a popout window.
+   * Open the DSH chat.
    *
-   * A popout is a real OS window (`openPopoutLeaf`), which is what "separate
-   * from normal card making" means for a user who wants both on screen.
+   * A chat needs width, so the default is the right sidebar rather than a
+   * floating panel over the note; `tab` and a popout stay available from the
+   * commands for a second screen. The old AI studio occupied the same view type,
+   * so an already-open leaf is reused instead of erroring.
    */
-  /** Set once the host accepted the skill, so the layout-ready retry is a no-op. */
-  private skillRegistered = false;
-
-  /**
-   * Register `flashcards.makeCards` with the host.
-   *
-   * A missing host is not an error: it is the standalone case, and the entry
-   * points stay hidden behind `hostGate` until the host is installed. A version
-   * mismatch logs and hides rather than running a skill whose shape the host
-   * does not understand.
-   */
-  private registerHostSkill(): void {
-    if (this.skillRegistered) return;
-    const api = getApi<HostSkillApi>(this.app, PLUGIN_IDS.ai, API_VERSION);
-    if (!api?.registerSkill) return;
-    const result = api.registerSkill(flashcardsSkill(() => this.activateAiStudio()));
-    if (!result.ok) {
-      console.warn(`[sfc-flashcards] AI 技能未注册：${result.message ?? result.reason ?? "未知原因"}`);
-      return;
-    }
-    this.skillRegistered = true;
-    this.register(() => api.unregisterSkill?.("flashcards.makeCards"));
+  /** Open the DSH chat with a prompt pre-filled, but do not send it. */
+  openAgentWithPrompt(text: string): void {
+    void (async () => {
+      await this.activateAiStudio();
+      const leaf = this.app.workspace.getLeavesOfType(DSH_CHAT_VIEW_TYPE)[0];
+      const view = leaf?.view;
+      if (view instanceof DshChatView) view.prefill(text);
+    })();
   }
 
-  /**
-   * Open the AI card workspace.
-   *
-   * The default is the floating panel. A workspace that takes a tab competes
-   * with the note the cards are being made from -- you cannot read the sentence
-   * you are turning into a card while the thing making the card has the tab --
-   * so the panel is what the ribbon and the commands open. `tab` stays for a
-   * second screen or a pane wide enough for all three columns.
-   */
   async activateAiStudio(options: { mode?: "panel" | "tab"; popout?: boolean } = {}): Promise<void> {
-    if ((options.mode ?? "panel") === "panel") {
-      this.openAiStudioPanel();
-      return;
-    }
-    const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_STUDIO)[0];
+    this.captureActiveSelection();
+    // Refresh the workspace skill on the way in: the agent needs the current API
+    // version, and a stale skill is worse than no skill. Unchanged files are a
+    // no-op; a failure is reported but never blocks the chat.
+    void ensureAgentSkill(this).then((result) => {
+      if (result === "failed") new Notice("更新 DSH 技能失败，Agent 仍可对话；请检查 .dsh/skills 是否可写。", 8000);
+      if (result === "installed" || result === "updated") new Notice("已同步闪卡 Agent 技能。", 4000);
+    });
+    const existing = this.app.workspace.getLeavesOfType(DSH_CHAT_VIEW_TYPE)[0];
     const leaf =
       existing ??
       (options.popout
         ? this.app.workspace.openPopoutLeaf({ size: { width: 1100, height: 800 } })
-        : this.app.workspace.getLeaf(true));
-    await leaf.setViewState({ type: VIEW_TYPE_AI_STUDIO, active: true });
+        : options.mode === "tab"
+          ? this.app.workspace.getLeaf(true)
+          : this.app.workspace.getRightLeaf(false));
+    if (!leaf) return;
+    await leaf.setViewState({ type: DSH_CHAT_VIEW_TYPE, active: true });
     void this.app.workspace.revealLeaf(leaf);
-    // A selection stored while the view was already open would otherwise sit in
-    // the pending field forever: `onOpen` only runs when the view is created.
     const view = leaf.view;
-    if (view instanceof AiStudioView) view.refreshFromPending();
+    if (view instanceof DshChatView) view.refresh();
   }
 
-  /** One panel per plugin: a second entry point reveals it instead of stacking. */
-  private openAiStudioPanel(): void {
-    if (this.aiStudioPanel && !this.aiStudioPanel.isClosed) {
-      this.aiStudioPanel.reveal();
-      return;
-    }
-    const panel = new AiStudioPanel(this);
-    this.aiStudioPanel = panel;
-    // Registered rather than closed in `onunload`: a plugin reload leaves no
-    // orphan window behind, and the panel is gone the moment the plugin is.
-    this.register(() => panel.close());
+  /**
+   * Snapshot the editor selection before the chat takes focus.
+   *
+   * The editor menu already passes it, but the ribbon button and the command
+   * palette are just as common; without this they open the chat after the
+   * editor has lost the selection. Never overwrites a menu-supplied value.
+   */
+  private captureActiveSelection(): void {
+    if (this.pendingAiSelection) return;
+    const file = this.app.workspace.getActiveFile();
+    const editor = this.app.workspace.getActiveViewOfType(MarkdownView)?.editor;
+    const quote = editor?.getSelection().trim() ?? "";
+    if (!file || !quote) return;
+    const range = editor?.listSelections()[0];
+    this.pendingAiSelection = {
+      file: file.path,
+      fromLine: range?.anchor.line ?? 0,
+      toLine: range?.head.line ?? 0,
+      toCh: range?.head.ch ?? 0,
+      quote,
+    };
   }
 
   /** The selection the workspace should consume on its next open. */
@@ -662,12 +979,6 @@ export default class SfcFlashcards extends Plugin {
     const pending = this.pendingAiSelection;
     this.pendingAiSelection = null;
     return pending;
-  }
-
-  /** Keep a finished run for the process panel, bounded by the setting. */
-  rememberAiRun(snapshot: AiRunSnapshot): void {
-    const limit = Math.max(1, Math.floor(this.store.settings.aiTraceKeepRuns));
-    this.aiRunHistory = [snapshot, ...this.aiRunHistory].slice(0, limit);
   }
 
   /** Load an AI workspace draft into the ordinary studio, where saving already lives. */
@@ -883,7 +1194,12 @@ export default class SfcFlashcards extends Plugin {
     // quota can leave it at zero while learning steps are pending. Negative
     // numbers must never reach the label.
     const due = Math.max(0, plan.counts.total);
-    el.setText(dueLabel(due));
+    let label = dueLabel(due);
+    if (this.game && this.store.settings.gameMode) {
+      const snap = this.game.snapshot();
+      label = snap.rank.title + " · " + label;
+    }
+    el.setText(label);
     el.setAttribute("aria-label", dueTooltip(due));
   }
 
@@ -1075,11 +1391,18 @@ export default class SfcFlashcards extends Plugin {
       sprint?: boolean;
       listId?: string;
       practice?: boolean;
+      /** True when the answer was recorded on a phone while the vault was closed. */
+      offline?: boolean;
     } = {},
+    /** The instant the answer actually happened. Omitted means "now". */
+    at?: Date,
   ): ReviewOutcome | null {
     const card = this.store.card(cardId);
     if (!card) return null;
-    const now = new Date();
+    // Replaying an offline answer at its own timestamp is the whole point of
+    // this parameter: grading it at sync time would compress a week of answers
+    // into one evening and hand FSRS intervals that never happened.
+    const now = at && Number.isFinite(at.getTime()) ? at : new Date();
     const logOnly =
       (meta.sprint === true && !this.store.settings.wrongSprintWrites) || meta.practice === true;
     const scheduler = this.schedulerFor();
@@ -1124,6 +1447,7 @@ export default class SfcFlashcards extends Plugin {
         ...(meta.sprint ? { sprint: true } : {}),
         ...(meta.listId ? { listId: meta.listId } : {}),
         ...(meta.practice ? { practice: true } : {}),
+        ...(meta.offline ? { offline: true } : {}),
       },
       next: outcome
         ? {
@@ -1136,6 +1460,8 @@ export default class SfcFlashcards extends Plugin {
           }
         : null,
     });
+    this.game.afterAnswer();
+    this.refreshStatusBar();
     return outcome;
   }
 
@@ -1682,6 +2008,110 @@ export default class SfcFlashcards extends Plugin {
     if (leaf) void workspace.revealLeaf(leaf);
   }
 
+  /** Open the review pane scoped to one quest's decks. */
+  async openStudyDecks(decks: string[]): Promise<void> {
+    if (!decks.length) return;
+    this.store.updateSettings({ deckFilter: decks.join(",") });
+    await this.activateStudyView();
+  }
+
+  /** Fill the voice cache for one group so it can be listened to offline. */
+  async warmSpeech(label: string, cards: Card[]): Promise<void> {
+    new Notice(`正在为“${label}”生成语音（${cards.length} 张）…`, 4000);
+    const notice = new Notice("语音缓存：准备中", 0);
+    try {
+      const result = await this.speech.warm(cards, (done, total) => {
+        notice.setMessage(`语音缓存：${done}/${total}`);
+      });
+      notice.hide();
+      const tail = result.failed ? `，${result.failed} 段失败` : "";
+      new Notice(`语音缓存完成：${result.done} 张${tail}`, 6000);
+    } catch (error) {
+      notice.hide();
+      new Notice("生成语音失败：" + (error instanceof Error ? error.message : String(error)), 8000);
+    }
+  }
+
+  /** Open the card centre on the diagnosis tab. */
+  async openDiagnoseCenter(): Promise<void> {
+    const { workspace } = this.app;
+    let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0] ?? null;
+    if (!leaf) leaf = workspace.getLeaf(true);
+    await leaf.setViewState({ type: VIEW_TYPE_STUDY, active: true });
+    void workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof StudyView) view.showDiagnose();
+  }
+
+  /** Drill one explicit set of cards, used by the diagnosis page. */
+  async startStudyCards(ids: string[], label: string): Promise<void> {
+    if (!ids.length) return;
+    const { workspace } = this.app;
+    let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0] ?? null;
+    if (!leaf) leaf = workspace.getLeaf(true);
+    await leaf.setViewState({ type: VIEW_TYPE_STUDY, active: true });
+    void workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof StudyView) view.startCards(ids, label);
+  }
+
+  /**
+   * Write this period's review note into the vault.
+   *
+   * The note is generated from the same report the diagnosis page renders, so
+   * the file and the page can never quote different numbers. An existing note
+   * for the same day is appended to, never overwritten: the earlier run and
+   * whatever the user wrote under it stay readable.
+   */
+  async exportReview(preset?: PeriodPreset): Promise<void> {
+    const chosen = preset ?? this.store.settings.reviewPreset;
+    const context = buildReviewContext(this, chosen);
+    if (context.report.totals.answers === 0) {
+      new Notice("这段时间还没有作答记录，先练一组再来复盘。");
+      return;
+    }
+    const markdown = reviewMarkdown(context, this.store.settings.reviewPassLine);
+    try {
+      const file = await writeReviewNote(
+        this.app,
+        this.store.settings.reviewFolder,
+        context.report,
+        markdown,
+      );
+      new Notice(`已生成复盘：${file.path}`, 8000);
+      await this.app.workspace.getLeaf(false).openFile(file);
+    } catch (error) {
+      new Notice(`导出复盘失败：${error instanceof Error ? error.message : String(error)}`, 12000);
+    }
+  }
+
+  /** Open the card centre on its domain tab; this path uses the view that already renders. */
+  async openDomainCenter(): Promise<void> {
+    const { workspace } = this.app;
+    let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0] ?? null;
+    if (!leaf) leaf = workspace.getLeaf(true);
+    await leaf.setViewState({ type: VIEW_TYPE_STUDY, active: true });
+    void workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof StudyView) view.showDomain();
+    // The standalone tab is retired on this path so it cannot show a blank pane.
+    for (const stale of workspace.getLeavesOfType(VIEW_TYPE_QUEST)) stale.detach();
+  }
+
+
+  /** Re-draw every surface the game layer owns, after a setting change or a reset. */
+  refreshGameSurfaces(): void {
+    this.refreshStatusBar();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_QUEST)) {
+      const view = leaf.view;
+      if (view instanceof QuestView) view.render();
+    }
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_STUDY)) {
+      const view = leaf.view;
+      if (view instanceof StudyView) view.render();
+    }
+  }
+
   /** Jump the open study pane straight onto one card. */
   studyCardNow(cardId: string): void {
     const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_STUDY)[0]?.view;
@@ -1759,6 +2189,9 @@ export default class SfcFlashcards extends Plugin {
     );
     if (store.report.corruptBackup) {
       lines.push(`此前的数据已保留在：${store.report.corruptBackup}`);
+    }
+    if (store.report.cardListsCorruptBackup) {
+      lines.push(`卡列表备份：${store.report.cardListsCorruptBackup}`);
     }
     lines.push("");
     lines.push(`扫描目录：${settings.folders.length ? settings.folders.join("、") : "（全库）"}`);

@@ -52,6 +52,38 @@ export function moveCard(list: CardList, from: number, to: number, now: string):
   return { ...list, cardIds: ids, updatedAt: now };
 }
 
+/** Move one card to a final index; out-of-range targets clamp, missing ids are a no-op. */
+export function moveCardTo(list: CardList, cardId: string, toIndex: number, now: string): CardList {
+  const ids = [...list.cardIds];
+  const from = ids.indexOf(cardId);
+  if (from < 0) return { ...list, updatedAt: now };
+  const [moved] = ids.splice(from, 1);
+  if (moved === undefined) return { ...list, updatedAt: now };
+  const to = Math.max(0, Math.min(ids.length, Math.trunc(toIndex)));
+  ids.splice(to, 0, moved);
+  return { ...list, cardIds: ids, updatedAt: now };
+}
+
+/** Manual drag implies manual order; without this a due/random list would ignore it. */
+export function reorderManual(list: CardList, now: string): CardList {
+  if (list.order === "manual") return { ...list, updatedAt: now };
+  return { ...list, order: "manual", updatedAt: now };
+}
+
+/** Copy a list's cards and settings under a new name and id. */
+export function duplicateCardList(list: CardList, name: string, now: string): CardList {
+  const copy = newCardList(name, now);
+  return {
+    ...copy,
+    cardIds: [...list.cardIds],
+    order: "manual",
+    scope: list.scope,
+    practice: list.practice,
+    pinned: false,
+    updatedAt: now,
+  };
+}
+
 /** Drop ids whose cards no longer exist; never touches the cards themselves. */
 export function pruneList(list: CardList, knownIds: Set<string>): { list: CardList; removed: string[] } {
   const removed = list.cardIds.filter((id) => !knownIds.has(id));
@@ -82,7 +114,8 @@ export function cardListQueue(
     const card = byId.get(id);
     return card ? isDue(card, options.now) : false;
   });
-  const rest = available.filter((id) => !due.includes(id));
+  const dueSet = new Set(due);
+  const rest = available.filter((id) => !dueSet.has(id));
 
   if (list.scope === "due") {
     return due.sort((a, b) => String(byId.get(a)?.due ?? "").localeCompare(String(byId.get(b)?.due ?? "")));

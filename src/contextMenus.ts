@@ -77,11 +77,7 @@ export function menuFor(surface: MenuSurface, input: MenuInput = {}): MenuEntry[
       add(2, "tags", "编辑标签");
       add(3, "suspend", card?.suspended ? "恢复" : "暂停", card?.suspended ? "play" : "pause");
       add(3, "bury", "埋藏（今天不再出现）");
-      // AI first in its own group: it edits the card, while the entries below
-      // copy or destroy it, and mixing the two is how a mis-click costs work.
-      add(4, "ai-explain", "AI 生成解析", "sparkles");
-      add(4, "ai-keypoints", "AI 补全要点", "list-checks", card?.questionKind !== "essay");
-      add(4, "ai-memory", "AI 写记忆口诀", "lightbulb");
+      // Per-field AI is retired with the old in-pane path; the DSH chat owns it.
       add(5, "copy-id", "复制卡片 id");
       add(5, "copy-prompt", "复制题面");
       add(6, "delete-marker", "删除无用的段落标记", "eraser", !card?.lastOnBlock);

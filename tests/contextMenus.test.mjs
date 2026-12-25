@@ -24,7 +24,7 @@ test("each module gets its own menu, not one global list", () => {
   assert.notDeepEqual(library, deck);
 });
 
-test("a library card menu offers study, edit, AI and delete in groups", () => {
+test("a library card menu offers study, edit and delete in groups", () => {
   const entries = menuFor("library-card", {
     card: { id: "c1", suspended: false, hasLinks: true, hasFile: true },
   });
@@ -35,7 +35,6 @@ test("a library card menu offers study, edit, AI and delete in groups", () => {
       "link", "unlink", "source", "filter-deck",
       "move-deck", "tags",
       "suspend", "bury",
-      "ai-explain", "ai-keypoints", "ai-memory",
       "copy-id", "copy-prompt",
       "delete-marker", "delete",
     ],
@@ -54,17 +53,11 @@ test("a library card menu offers study, edit, AI and delete in groups", () => {
   assert.equal(last.find((entry) => entry.action === "delete-marker").disabled, false);
 });
 
-test("AI key-point generation is offered only for essay cards", () => {
-  const recall = menuFor("library-card", {
-    card: { id: "c1", suspended: false, hasLinks: false, hasFile: true, questionKind: "recall" },
+test("per-field AI actions are retired from the card menu", () => {
+  const entries = menuFor("library-card", {
+    card: { id: "c1", suspended: false, hasLinks: false, hasFile: true, questionKind: "essay" },
   });
-  assert.equal(recall.find((entry) => entry.action === "ai-keypoints").disabled, true);
-  assert.equal(recall.find((entry) => entry.action === "ai-explain").disabled, undefined);
-
-  const essay = menuFor("library-card", {
-    card: { id: "c2", suspended: false, hasLinks: false, hasFile: true, questionKind: "essay" },
-  });
-  assert.equal(essay.find((entry) => entry.action === "ai-keypoints").disabled, false);
+  assert.equal(entries.some((entry) => entry.action.startsWith("ai-")), false);
 });
 test("unavailable actions are disabled data, not click-time errors", () => {
   const card = menuFor("library-card", {

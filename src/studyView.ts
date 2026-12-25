@@ -40,6 +40,11 @@ import {
 import { iconName } from "../sdk/src/icons";
 import { confirmAction, promptText } from "../sdk/src/uiDialogs";
 import type SfcFlashcards from "./main";
+import { DomainPanel } from "./gameView";
+import { DiagnosePanel } from "./diagnoseView";
+import { chooseReason } from "./reasonModal";
+import { buildSkillTree, nodeForCard } from "../sdk/src/skills";
+import type { SpeechPhase } from "../sdk/src/speech";
 import {
   RATINGS,
   RATING_LABELS,
@@ -51,8 +56,22 @@ import {
 } from "../sdk/src/fsrs";
 import { buildQueue, emptyReason, isDue, type EmptyReason, type QueuePlan } from "../sdk/src/queue";
 import { dayOfInstant, daysBetween } from "../sdk/src/clock";
+import {
+  getApi,
+  PLUGIN_IDS,
+  TODO_API_VERSION,
+  type TodoApi,
+  type TodoCalendarEntry,
+  type TodoTaskGroups,
+  type TodoTaskSummary,
+} from "../sdk/src/api";
+import { monthGrid, monthLabel, weekdayLabels, shiftSpan, dayLabel } from "../sdk/src/calendar";
+import { CalendarDayModal } from "./calendarDayModal";
+import { TaskDraftInboxModal } from "./taskDraftInbox";
 import { formatBytes, formatDuration } from "../sdk/src/interval";
 import { splitFrontBack, renderMarkdown } from "./render";
+import { renderExplanation } from "./explanationRender";
+import { renderConsolidationPulse, renderDomainHud, renderExpeditionCard, renderSessionReport } from "./gameHud";
 import { SLOT_CLOSE, SLOT_OPEN, cutSlot, removeSlot, resolvedSlots, slotsOf, splitTemplate } from "./clozeDraft";
 import { deckNames } from "./vault";
 import {
@@ -80,6 +99,7 @@ import {
   type RatioRule,
   type Response,
 } from "./question";
+import { answerBodyText, correctAnswerText as correctAnswerTextOf } from "./answerFace";
 import { clipResponse, sprintIds, wrongCards, wrongSummary, type WrongEntry } from "./wrong";
 import {
   daySalt,
@@ -129,7 +149,7 @@ import { SortModal } from "./sortModal";
 import { ReorderModal } from "./reorderModal";
 import { LinkPickerModal, type LinkChoice } from "./linkPickerModal";
 import { detectSurface, menuFor, type MenuInput, type MenuSurface } from "./contextMenus";
-import { cardListQueue } from "./cardLists";
+import { cardListQueue, pruneList } from "./cardLists";
 import { addToToday, applyQueueEdits, normalizeEdits, removeFromToday } from "./queueEdits";
 import {
   completeSessionCard,
@@ -150,6 +170,18 @@ import {
   type OverviewStats,
 } from "./overview";
 import { CardListEditorModal, CardPickerModal, ListChooserModal, TodayListEditorModal } from "./cardListModal";
+import { CardPreviewModal } from "./cardPreviewModal";
+import { makeSortable } from "./sortable";
+import {
+  cardStatus,
+  filterCards,
+  sortCards,
+  statusCounts,
+  STATUS_KEYS,
+  STATUS_LABEL,
+  type CardSort,
+  type CardStatusKey,
+} from "./cardQuery";
 import { blockTextAt, findBlockTokens } from "./marker";
 import {
   MEDIA_ROOT,
@@ -167,7 +199,7 @@ export const VIEW_TYPE_STUDY = "sfc-flashcards-study";
 const LEARNING_WAIT_SECONDS = 20;
 
 /** Which page of the pane is showing. */
-type StudyTab = "home" | "lists" | "studio" | "library" | "wrong";
+type StudyTab = "home" | "lists" | "studio" | "library" | "wrong" | "domain" | "diagnose";
 
 const TABS: { id: StudyTab; label: string }[] = [
   { id: "home", label: "主页" },
@@ -175,6 +207,8 @@ const TABS: { id: StudyTab; label: string }[] = [
   { id: "studio", label: "制卡" },
   { id: "library", label: "卡片库" },
   { id: "wrong", label: "错题" },
+  { id: "domain", label: "认知域" },
+  { id: "diagnose", label: "诊断" },
 ];
 
 /** The three places a question can come from, in the words the form uses. */
@@ -304,6 +338,26 @@ export class StudyView extends ItemView {
   private session: Session | null = null;
   /** Home dashboard cache, keyed by review count plus the civil day. */
   private homeCache: { key: string; activity: Map<string, DayActivity>; stats: OverviewStats } | null = null;
+  /** Month shown by the home calendar, as YYYY-MM-01. */
+  private homeMonth = "";
+  private homeWorkbenchSeq = 0;
+  private homeWorkbenchLoading = false;
+  private homeGroups: TodoTaskGroups | null = null;
+  private homeCalendar: TodoCalendarEntry[] = [];
+  private homeWorkbenchError = "";
+  private homeTaskBody: HTMLElement | null = null;
+  private homeCalendarBody: HTMLElement | null = null;
+  private homeTodoApi: TodoApi | null = null;
+
+  // -- card list detail --------------------------------------------------
+  private listDetailId: string | null = null;
+  private listFilter: CardStatusKey | "all" = "all";
+  private listQuery = "";
+  private listSort: CardSort = "list";
+  private listSelected = new Set<string>();
+  private listHomeQuery = "";
+  private listHomeSort: "recent" | "name" | "count" = "recent";
+  private listUndo: { listId: string; ids: string[] } | null = null;
 
   // -- library selection -------------------------------------------------
   private selecting = false;
@@ -1058,7 +1112,7 @@ export class StudyView extends ItemView {
       options: {
         day,
         now,
-        newLimit: settings.newPerDay,
+        newLimit: settings.gameMode ? this.plugin.game.newPerDay() : settings.newPerDay,
         reviewLimit: settings.reviewsPerDay,
         decks,
         sorter: this.sortFor(),
@@ -1232,6 +1286,31 @@ export class StudyView extends ItemView {
     return ratioRuleFor(this.answerRule(), kind === "blank" ? "blank" : "short");
   }
 
+  /** Whether a card is on screen, so the speak commands can enable themselves. */
+  canSpeak(): boolean {
+    return this.currentCard() !== null;
+  }
+
+  /** The cards the current session will still show: what a batch warm-up would cover. */
+  speechWarmTarget(): { label: string; cards: Card[] } | null {
+    const session = this.session;
+    if (!session) return null;
+    const byId = new Map(this.plugin.store.allCards.map((card) => [card.id, card]));
+    const cards: Card[] = [];
+    for (const id of session.order) {
+      const card = byId.get(id);
+      if (card) cards.push(card);
+    }
+    return cards.length ? { label: session.label, cards } : null;
+  }
+
+  /** Read one face of the card on screen; the service stops the previous clip. */
+  speakCurrent(phase: SpeechPhase): void {
+    const card = this.currentCard();
+    if (!card) return;
+    void this.plugin.speech.speakCard(card, phase);
+  }
+
   private async rate(rating: Rating): Promise<void> {
     const card = this.currentCard();
     if (!card || this.busy) return;
@@ -1255,6 +1334,10 @@ export class StudyView extends ItemView {
       if (this.session && this.session.kind !== "due") completeSessionCard(this.session, cardId);
       // A practice session has no new interval to report, and the banner says so.
       if (result && !this.session?.practice) this.plugin.notify(`下次复习：${result.intervalLabel}`, 1500);
+      await this.collectReason(cardId, rating);
+      // Reading the answer here (not in the render path) keeps it in step with
+      // grading: the next card does not appear until the explanation is done.
+      await this.plugin.speech.autoAnswer(card);
       this.answered += 1;
       this.homeCache = null;
       this.currentId = null;
@@ -1291,7 +1374,7 @@ export class StudyView extends ItemView {
   }
 
   // -- rendering --------------------------------------------------------
-  private render(): void {
+  render(): void {
     const root = this.containerEl.children[1] as HTMLElement;
     root.empty();
     root.addClass("sfc-study");
@@ -1320,6 +1403,12 @@ export class StudyView extends ItemView {
       case "wrong":
         this.renderWrong(page);
         return;
+      case "domain":
+        this.domainPanel().render(page);
+        return;
+      case "diagnose":
+        this.diagnosePanel().render(page);
+        return;
     }
   }
 
@@ -1339,8 +1428,77 @@ export class StudyView extends ItemView {
     }
   }
 
+  /** The domain panel is created lazily and reused across renders. */
+  private diagnosePanelInstance: DiagnosePanel | null = null;
+
+  private diagnosePanel(): DiagnosePanel {
+    if (!this.diagnosePanelInstance) this.diagnosePanelInstance = new DiagnosePanel(this.plugin);
+    return this.diagnosePanelInstance;
+  }
+
+  private domainPanelInstance: DomainPanel | null = null;
+
+  private domainPanel(): DomainPanel {
+    if (!this.domainPanelInstance) this.domainPanelInstance = new DomainPanel(this.plugin);
+    return this.domainPanelInstance;
+  }
+
+  /** Public entry: bring the domain tab to the front. */
+  showDomain(): void {
+    this.switchTab("domain");
+  }
+
+  /** Open the diagnosis tab; used by the command and by other panes. */
+  showDiagnose(): void {
+    this.switchTab("diagnose");
+  }
+
+  /**
+   * Ask for a reason code after a wrong answer.
+   *
+   * The label is attached to the review record that was just appended, not to
+   * the card: the same card can fail for different reasons on different days,
+   * and only a per-answer label can tell a knowledge gap from a slip.
+   */
+  private async collectReason(cardId: string, rating: Rating): Promise<void> {
+    if (rating >= 3 || !this.plugin.store.settings.reviewCollectReason) return;
+    const entry = this.plugin.store.reviews[this.plugin.store.reviews.length - 1];
+    if (!entry || entry.cardId !== cardId) return;
+    const choice = await chooseReason(this.app);
+    if (!choice) return;
+    const tree = buildSkillTree(this.plugin.store.allCards, this.plugin.store.cardLists);
+    const node = nodeForCard(tree, cardId);
+    this.plugin.store.recordReason({
+      reviewId: entry.id,
+      cardId,
+      ...(node ? { nodeId: node.id } : {}),
+      code: choice.code,
+      ...(choice.sub ? { sub: choice.sub } : {}),
+      at: new Date().toISOString(),
+      source: "answer",
+    });
+  }
+
+  /**
+   * Drill an explicit set of cards outside the normal queue.
+   *
+   * The diagnosis page hands over a training group's card ids here, so "practise
+   * this weak group" does not have to create a card list just to schedule it.
+   */
+  startCards(ids: string[], label: string): void {
+    if (!ids.length) return;
+    this.exitSession();
+    this.session = startSession({ kind: "list", label, order: [...ids] });
+    this.planned = ids.length;
+    this.answered = 0;
+    this.tab = "lists";
+    this.animateNextRender = true;
+    void this.advance();
+  }
+
   private switchTab(tab: StudyTab): void {
     if (this.tab === tab) return;
+    if (tab !== "lists") this.listDetailId = null;
     this.tab = tab;
     // Set before rendering, consumed by the render itself. Kept as a flag rather
     // than passed down so every other call site of `render` stays still.
@@ -1521,6 +1679,23 @@ export class StudyView extends ItemView {
             ? "练习模式：作答会记进历史，但不会改变复习间隔。"
             : "列表里的卡片按设定的顺序复习；到期的排期照常更新。",
     });
+    // The game layer is a mode, so it is asked for here rather than being
+    // built into the banner: with it off the banner is byte-for-byte what it
+    // was before this feature existed.
+    // Only a due-queue session has a meaningful node. A card-list, sprint or
+    // wrong-answer session used to be attributed to the first deckFilter entry,
+    // which put another node's name and stability on the HUD (and into
+    // game.json). Those sessions now simply do not show the expedition.
+    if (
+      session.kind === "due" &&
+      this.plugin.store.settings.gameMode &&
+      this.plugin.store.settings.gameHud
+    ) {
+      const deck = this.plugin.game.sessionDeck() ?? this.plugin.store.settings.deckFilter.split(",")[0].trim();
+      if (deck) this.plugin.game.ensureExpedition(deck);
+      renderExpeditionCard(banner, this.plugin.game.snapshot());
+      renderDomainHud(banner, this.plugin.game.live());
+    }
     const exit = banner.createDiv({ cls: "sfc-actions" }).createEl("button", { cls: "sfc-btn sfc-small", text: "退出" });
     exit.onclick = () => {
       this.exitSession();
@@ -1566,6 +1741,10 @@ export class StudyView extends ItemView {
       cls: "sfc-muted",
       text: `${session.label}  本轮回答 ${session.done.size} 张${session.practice ? "  练习模式未写调度" : ""}。`,
     });
+    if (this.plugin.store.settings.gameMode) {
+      const report = this.plugin.game.finishSession();
+      if (report) renderSessionReport(body, report);
+    }
     const row = body.createDiv({ cls: "sfc-actions" });
     const again = row.createEl("button", { cls: "sfc-btn sfc-primary", text: "再复习一遍" });
     again.onclick = () => this.restartSession(false);
@@ -1582,13 +1761,30 @@ export class StudyView extends ItemView {
     const meta = root.createDiv({ cls: "sfc-meta" });
     this.paintCardMeta(meta, card);
 
-    const question = root.createDiv({ cls: "sfc-question" });
+    // The two faces are separate on purpose: a question and an answer that look
+    // alike are read as one block, and the moment of checking your answer
+    // disappears into the page.
+    const questionFace = root.createDiv({ cls: "sfc-face sfc-face-question" });
+    const faceLabel = questionFace.createDiv({ cls: "sfc-face-label" });
+    faceLabel.createSpan({ text: "题目" });
+    const faceTools = faceLabel.createDiv({ cls: "sfc-face-tools" });
+    const speakQuestion = faceTools.createEl("button", { cls: "sfc-btn sfc-btn-quiet", text: "朗读题目" });
+    speakQuestion.onclick = () => this.speakCurrent("question");
+    const speakAnswer = faceTools.createEl("button", { cls: "sfc-btn sfc-btn-quiet", text: "朗读答案" });
+    speakAnswer.onclick = () => this.speakCurrent("answer");
+    const question = questionFace.createDiv({ cls: "sfc-question" });
     void this.promptText(card).then((text) => {
       question.empty();
       void renderMarkdown(this.app, this, question, text, card.file);
     });
+    if (!this.revealed && !this.verdict) {
+      questionFace.createDiv({ cls: "sfc-reveal-hint", text: "空格 / 点下方按钮显示答案" });
+    }
 
     this.renderInteraction(root, card);
+    // Reading happens once per card: the guard lives in the service, not here,
+    // because this render runs again on reveal and on grading.
+    void this.plugin.speech.autoSpeak(card);
 
     if (this.verdict || this.revealed) {
       this.renderVerdict(root, card);
@@ -1638,34 +1834,12 @@ export class StudyView extends ItemView {
     const stored = (card.content?.answer ?? "").trim();
     if (stored) return stored;
     const sides = await this.plugin.cardSides(card.id);
-    return (sides?.back ?? "").trim() || this.correctAnswerText(card);
+    return answerBodyText(card, sides?.back);
   }
 
   /** The answer a mechanical grader would have accepted, in one line. */
   private correctAnswerText(card: Card): string {
-    const content = card.content;
-    if (!content) return "";
-    switch (content.kind) {
-      case "blank":
-        return (content.blanks ?? []).flatMap((blank) => blank.answers).join(" / ");
-      case "choice":
-        return (content.options ?? [])
-          .map((option, index) => (option.correct ? optionLetter(index) : ""))
-          .filter(Boolean)
-          .join("");
-      case "truefalse":
-        return content.tf === true ? "真" : content.tf === false ? "假" : "";
-      case "short":
-      case "recall":
-      case "essay":
-        return (content.answer ?? "").trim();
-      case "custom":
-        return content.custom?.grader === "accept"
-          ? (content.custom.accept ?? []).join(" / ")
-          : (content.answer ?? "").trim();
-      default:
-        return "";
-    }
+    return correctAnswerTextOf(card);
   }
 
   /** The control the current question kind is answered with. */
@@ -1983,8 +2157,11 @@ export class StudyView extends ItemView {
       }
     }
 
-    root.createEl("hr", { cls: "sfc-divider" });
-    const answer = root.createDiv({ cls: "sfc-answer" });
+    const answerFace = root.createDiv({ cls: "sfc-face sfc-face-answer" });
+    if (verdict?.correct === true) answerFace.addClass("is-good");
+    else if (verdict?.correct === false) answerFace.addClass("is-bad");
+    answerFace.createDiv({ cls: "sfc-face-label", text: "答案" });
+    const answer = answerFace.createDiv({ cls: "sfc-answer" });
     const holder = answer.createDiv({ cls: "sfc-answer-body" });
     // The answer side is re-read from the note so an edit shows up without a
     // rescan, and so nothing is duplicated into the plugin's own state.
@@ -2006,8 +2183,11 @@ export class StudyView extends ItemView {
 
     const explanation = (card.content?.explanation ?? "").trim();
     if (explanation) {
-      const box = root.createDiv({ cls: "sfc-explanation" });
-      void renderMarkdown(this.app, this, box, explanation, card.file);
+      const box = answerFace.createDiv({ cls: "sfc-explanation" });
+      void renderExplanation(this.app, this, box, explanation, card.file);
+    }
+    if (this.plugin.store.settings.gameMode && this.plugin.game.lastDelta) {
+      renderConsolidationPulse(root, this.plugin.game.lastDelta.deltaS, this.plugin.game.lastDelta.rating);
     }
     const extra = (card.content?.body ?? "").trim();
     if (extra) {
@@ -2154,6 +2334,11 @@ export class StudyView extends ItemView {
       }
     }
 
+    if (this.plugin.store.settings.gameMode) {
+      const report = this.plugin.game.finishSession();
+      if (report) renderSessionReport(box, report);
+    }
+
     const row = box.createDiv({ cls: "sfc-actions" });
     const again = row.createEl("button", { cls: "sfc-btn", text: "再查一次" });
     again.onclick = () => void this.advance();
@@ -2268,6 +2453,10 @@ export class StudyView extends ItemView {
     }
 
     if (this.draftErrors.length) this.renderDraftErrors(root);
+    // AI generation is a conversation, not a form. The ribbon/command opens the
+    // chat, which can see the note and stages results in the draft inbox; this
+    // studio stays a manual editor. The retired panel call remains only until
+    // its helpers are deleted in the same cleanup as the old AI settings.
     this.renderAiPanel(root, draft);
     this.renderKindPicker(root, draft);
     this.renderDraftForm(root, draft);
@@ -2293,6 +2482,11 @@ export class StudyView extends ItemView {
    *   timeout is the moment a user decides the feature is not worth it.
    */
   private renderAiPanel(root: HTMLElement, draft: StudioDraft): void {
+    // Retired: the DSH Agent chat owns generation. The body stays compiled for
+    // the trace/run helpers until the old AI settings are removed.
+    void root;
+    void draft;
+    return;
     const panel = root.createDiv({ cls: "sfc-ai-card sfc-panel" });
     const gate = hostGate(this.app);
     if (!gate.ok) {
@@ -3530,10 +3724,11 @@ export class StudyView extends ItemView {
    * thinking "this part".
    */
   private markAiField(cell: HTMLElement, target: AiFieldTarget): void {
-    const field = cell.parentElement;
-    if (!field) return;
-    field.setAttribute("data-sfc-field", target);
-    field.oncontextmenu = (event) => this.onFieldContextMenu(event, target);
+    // Per-field AI is retired with the old in-pane path; the DSH chat owns
+    // generation and the studio form stays a plain form.
+    void cell;
+    void target;
+    void this.onFieldContextMenu;
   }
 
   private onFieldContextMenu(event: MouseEvent, target: AiFieldTarget): void {
@@ -4388,6 +4583,256 @@ export class StudyView extends ItemView {
     return this.homeCache;
   }
 
+  // -- home workbench: tasks and calendar ---------------------------------
+
+  private renderHomeWorkbench(root: HTMLElement): void {
+    const wrap = root.createDiv({ cls: "sfc-home-workbench" });
+    const taskPanel = this.panel(wrap, "今日任务", [
+      { label: "打开任务", onClick: () => this.openTodoPane() },
+      { label: "AI 安排", onClick: () => this.askAgentForTasks() },
+    ], "home-tasks");
+    this.homeTaskBody = taskPanel;
+    const calendarPanel = this.panel(wrap, "月历", [
+      { label: "打开日历", onClick: () => this.openTodoCalendar() },
+    ], "home-calendar");
+    this.homeCalendarBody = calendarPanel;
+    this.renderHomeTasks();
+    this.renderHomeCalendar();
+    void this.loadHomeWorkbench();
+  }
+
+  private async loadHomeWorkbench(): Promise<void> {
+    if (this.homeWorkbenchLoading) return;
+    this.homeWorkbenchLoading = true;
+    const seq = ++this.homeWorkbenchSeq;
+    this.homeTodoApi = getApi<TodoApi>(this.plugin.app, PLUGIN_IDS.todo, TODO_API_VERSION);
+    let groups: TodoTaskGroups | null = null;
+    let calendar: TodoCalendarEntry[] = [];
+    let error = "";
+    if (this.homeTodoApi) {
+      const month = this.homeMonth || dayOfInstant(Date.now()).slice(0, 7) + "-01";
+      const cells = monthGrid(month, this.plugin.store.settings.calendarWeekStart);
+      const start = cells[0]?.day ?? month;
+      const end = cells[cells.length - 1]?.day ?? month;
+      try {
+        groups = await this.homeTodoApi.taskGroups();
+        calendar = await this.homeTodoApi.calendar({ start, end });
+      } catch (problem) {
+        error = describe(problem);
+      }
+    } else {
+      error = "未找到 Daily Todos 任务插件（需要 v3）。启用并更新后，任务与月历会出现在这里。";
+    }
+    if (seq !== this.homeWorkbenchSeq) return;
+    this.homeWorkbenchLoading = false;
+    this.homeGroups = groups;
+    this.homeCalendar = calendar;
+    this.homeWorkbenchError = error;
+    this.renderHomeTasks();
+    this.renderHomeCalendar();
+  }
+
+  private homeMonthValue(): string {
+    if (this.homeMonth) return this.homeMonth;
+    return dayOfInstant(Date.now()).slice(0, 7) + "-01";
+  }
+
+  private renderHomeTasks(): void {
+    const body = this.homeTaskBody;
+    if (!body) return;
+    body.empty();
+    if (!this.homeTodoApi) {
+      body.createDiv({ cls: "sfc-muted sfc-small", text: this.homeWorkbenchError || "任务插件不可用。" });
+      return;
+    }
+    if (this.homeWorkbenchError) {
+      body.createDiv({ cls: "sfc-muted sfc-small", text: this.homeWorkbenchError });
+      return;
+    }
+    const groups = this.homeGroups;
+    if (!groups) {
+      body.createDiv({ cls: "sfc-muted sfc-small", text: "正在读取任务…" });
+      return;
+    }
+    const sections: { key: keyof TodoTaskGroups; label: string }[] = [
+      { key: "overdue", label: "逾期" },
+      { key: "today", label: "今天" },
+      { key: "upcoming", label: "未来 7 天" },
+    ];
+    let shown = 0;
+    for (const section of sections) {
+      const rows = groups[section.key].filter((task) => !task.cancelled).slice(0, 5);
+      if (!rows.length) continue;
+      body.createDiv({ cls: "sfc-task-section", text: section.label + " · " + String(groups[section.key].length) });
+      for (const task of rows) {
+        this.renderHomeTaskRow(body, task);
+        shown += 1;
+      }
+    }
+    if (!shown) body.createDiv({ cls: "sfc-muted sfc-small", text: "今天没有任务。可以直接让 Agent 帮你安排。" });
+    const pending = this.plugin.taskDrafts?.pending().length ?? 0;
+    if (pending) {
+      const open = body.createEl("button", { cls: "sfc-btn sfc-small sfc-task-draft-link", text: "AI 任务草稿 " + String(pending), attr: { type: "button" } });
+      open.onclick = () => new TaskDraftInboxModal(this.app, this.plugin).open();
+    }
+  }
+
+  private renderHomeTaskRow(parent: HTMLElement, task: TodoTaskSummary): void {
+    const row = parent.createDiv({ cls: "sfc-task-row" + (task.done ? " is-done" : "") });
+    const check = row.createEl("button", {
+      cls: "sfc-task-check" + (task.done ? " is-done" : ""),
+      text: task.done ? "✓" : "",
+      attr: { type: "button", "aria-label": task.done ? "取消完成" : "完成" },
+    });
+    check.onclick = (event) => {
+      event.stopPropagation();
+      void this.toggleHomeTask(task);
+    };
+    const main = row.createDiv({ cls: "sfc-task-main" });
+    main.createDiv({ cls: "sfc-task-title", text: task.description });
+    const meta = main.createDiv({ cls: "sfc-muted sfc-small" });
+    const bits: string[] = [];
+    if (task.due) bits.push(task.due);
+    else if (task.scheduled) bits.push("计划 " + task.scheduled);
+    if (task.priority) bits.push(task.priority);
+    if (task.recurrence) bits.push("重复");
+    if (task.target) bits.push("目标 " + String(task.target));
+    meta.setText(bits.join(" · ") || "无日期");
+    row.onclick = () => void this.homeTodoApi?.focusTodo(task.id);
+  }
+
+  private async toggleHomeTask(task: TodoTaskSummary): Promise<void> {
+    if (!this.homeTodoApi) return;
+    const result = await this.homeTodoApi.toggleTask(task.id);
+    if (!result.ok) new Notice(result.message || "任务更新失败。");
+    await this.loadHomeWorkbench();
+  }
+
+  private homeCalendarCells(): ReturnType<typeof monthGrid> {
+    return monthGrid(this.homeMonthValue(), this.plugin.store.settings.calendarWeekStart);
+  }
+
+  private renderHomeCalendar(): void {
+    const body = this.homeCalendarBody;
+    if (!body) return;
+    body.empty();
+    const month = this.homeMonthValue();
+    const bar = body.createDiv({ cls: "sfc-home-calendar-bar" });
+    const prev = bar.createEl("button", { cls: "sfc-btn sfc-small", text: "‹", attr: { type: "button", "aria-label": "上个月" } });
+    prev.onclick = () => {
+      this.homeMonth = shiftSpan("month", month, -1, this.plugin.store.settings.calendarWeekStart);
+      this.renderHomeCalendar();
+      void this.loadHomeWorkbench();
+    };
+    bar.createSpan({ cls: "sfc-home-calendar-label", text: monthLabel(month) });
+    const next = bar.createEl("button", { cls: "sfc-btn sfc-small", text: "›", attr: { type: "button", "aria-label": "下个月" } });
+    next.onclick = () => {
+      this.homeMonth = shiftSpan("month", month, 1, this.plugin.store.settings.calendarWeekStart);
+      this.renderHomeCalendar();
+      void this.loadHomeWorkbench();
+    };
+    const today = bar.createEl("button", { cls: "sfc-btn sfc-small", text: "今天", attr: { type: "button" } });
+    today.onclick = () => {
+      this.homeMonth = dayOfInstant(Date.now()).slice(0, 7) + "-01";
+      this.renderHomeCalendar();
+      void this.loadHomeWorkbench();
+    };
+    if (this.homeTodoApi) {
+      const open = bar.createEl("button", { cls: "sfc-btn sfc-small", text: "打开", attr: { type: "button" } });
+      open.onclick = () => void this.openTodoCalendar();
+    }
+    const week = body.createDiv({ cls: "sfc-home-calendar-week" });
+    for (const name of weekdayLabels(this.plugin.store.settings.calendarWeekStart)) week.createSpan({ cls: "sfc-muted sfc-small", text: name });
+    const dueByDay = this.dueCardsByDay();
+    const milestoneByDay = this.milestonesByDay();
+    const grid = body.createDiv({ cls: "sfc-home-calendar-grid" });
+    const todayDay = dayOfInstant(Date.now());
+    const taskCounts = new Map<string, number>();
+    for (const entry of this.homeCalendar) taskCounts.set(entry.day, (taskCounts.get(entry.day) ?? 0) + 1);
+    for (const cell of this.homeCalendarCells()) {
+      const button = grid.createEl("button", {
+        cls: "sfc-home-calendar-cell" + (cell.inMonth ? "" : " is-outside") + (cell.day === todayDay ? " is-today" : ""),
+        attr: { type: "button", "aria-label": dayLabel(cell.day) },
+      });
+      button.createSpan({ cls: "sfc-home-calendar-day", text: String(Number(cell.day.slice(8, 10))) });
+      const marks = button.createDiv({ cls: "sfc-home-calendar-marks" });
+      const taskCount = taskCounts.get(cell.day) ?? 0;
+      const dueCount = dueByDay.get(cell.day) ?? 0;
+      const milestones = milestoneByDay.get(cell.day) ?? 0;
+      if (taskCount) marks.createSpan({ cls: "sfc-home-calendar-mark is-task", text: "任务 " + String(taskCount) });
+      if (dueCount) marks.createSpan({ cls: "sfc-home-calendar-mark is-card", text: "卡 " + String(dueCount) });
+      if (milestones) marks.createSpan({ cls: "sfc-home-calendar-mark is-milestone", text: "计划" });
+      button.onclick = () => this.openHomeCalendarDay(cell.day);
+    }
+    if (this.homeWorkbenchError && !this.homeTodoApi) body.createDiv({ cls: "sfc-muted sfc-small", text: this.homeWorkbenchError });
+  }
+
+  private dueCardsByDay(): Map<string, number> {
+    const map = new Map<string, number>();
+    for (const card of this.plugin.store.allCards) {
+      if (card.orphaned || card.suspended) continue;
+      const day = card.due.slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+      map.set(day, (map.get(day) ?? 0) + 1);
+    }
+    return map;
+  }
+
+  private milestonesByDay(): Map<string, number> {
+    const map = new Map<string, number>();
+    const plan = this.plugin.plans.active();
+    for (const milestone of plan?.milestones ?? []) map.set(milestone.day, (map.get(milestone.day) ?? 0) + 1);
+    return map;
+  }
+
+  private openHomeCalendarDay(day: string): void {
+    const entries = this.homeCalendar.filter((entry) => entry.day === day);
+    const byId = new Map<string, TodoTaskSummary>();
+    for (const entry of entries) byId.set(entry.task.id, entry.task);
+    for (const group of Object.values(this.homeGroups ?? {})) {
+      for (const task of group) if (task.due === day || task.scheduled === day || task.start === day) byId.set(task.id, task);
+    }
+    const cards = this.plugin.store.allCards.filter((card) => !card.orphaned && !card.suspended && card.due.slice(0, 10) === day);
+    const milestones = (this.plugin.plans.active()?.milestones ?? []).filter((milestone) => milestone.day === day);
+    new CalendarDayModal(this.app, { day, tasks: [...byId.values()], entries, cards, milestones }, {
+      toggleTask: (id) => {
+        void (async () => {
+          if (!this.homeTodoApi) return;
+          const result = await this.homeTodoApi.toggleTask(id);
+          if (!result.ok) new Notice(result.message || "任务更新失败。");
+          await this.loadHomeWorkbench();
+        })();
+      },
+      openTask: (task) => void this.homeTodoApi?.focusTodo(task.id),
+      openCalendar: () => void this.openTodoCalendar(),
+      openStudy: () => void this.plugin.activateStudyView(),
+      askAgent: (dayValue, data) => this.askAgentForDay(dayValue, data),
+    }).open();
+  }
+
+  private openTodoPane(): void {
+    void this.homeTodoApi?.openTodos();
+  }
+
+  private openTodoCalendar(): void {
+    void this.homeTodoApi?.openCalendar(this.homeMonthValue());
+  }
+
+  private askAgentForTasks(): void {
+    this.plugin.openAgentWithPrompt("请根据我当前的任务和复习情况，安排今天和本周的学习任务。先用 getContext 读取上下文；需要新任务时调用 stageTasks 暂存任务草稿，不要直接写任务。");
+  }
+
+  private askAgentForDay(day: string, data: { tasks: TodoTaskSummary[]; cards: { preview?: string }[]; milestones: { label: string }[] }): void {
+    const summary = [
+      "请安排 " + day + " 的学习任务。",
+      "当天任务：" + (data.tasks.map((task) => task.description).join("、") || "无"),
+      "到期卡片：" + String(data.cards.length) + " 张",
+      "计划节点：" + (data.milestones.map((milestone) => milestone.label).join("、") || "无"),
+      "需要新任务时调用 stageTasks 暂存任务草稿，不要直接写任务。",
+    ].join("\n");
+    this.plugin.openAgentWithPrompt(summary);
+  }
+
   private renderHome(root: HTMLElement): void {
     const { stats, activity } = this.homeData();
     const hero = this.panel(root, "卡片中心");
@@ -4411,6 +4856,8 @@ export class StudyView extends ItemView {
     StudyView.stat(grid, "学习中", String(stats.learning));
     StudyView.stat(grid, "总卡片", String(stats.total));
     StudyView.stat(grid, "连续天数", String(stats.streak));
+
+    this.renderHomeWorkbench(root);
 
     const today = this.panel(root, "今日列表", [
       { label: "编辑", onClick: () => this.openTodayListEditor() },
@@ -4519,7 +4966,15 @@ export class StudyView extends ItemView {
       this.renderSession(root);
       return;
     }
+    const detail = this.listDetailId
+      ? this.plugin.store.cardLists.find((list) => list.id === this.listDetailId) ?? null
+      : null;
+    if (detail) {
+      this.renderCardListDetail(root, detail);
+      return;
+    }
     this.renderSortBar(root);
+    const day = dayOfInstant(Date.now());
     const lists = this.plugin.store.cardLists;
     const today = this.panel(root, "今日列表", [
       { label: "编辑", onClick: () => this.openTodayListEditor() },
@@ -4527,37 +4982,452 @@ export class StudyView extends ItemView {
     ]);
     const ids = this.todayQueueIds();
     const done = this.homeCache?.stats.reviewedToday ?? 0;
-    today.createDiv({ cls: "sfc-muted sfc-small", text: `${ids.length} 张待复习  今天已学 ${done} 张` });
+    today.createDiv({ cls: "sfc-muted sfc-small", text: ids.length + " 张待复习  今天已学 " + done + " 张" });
     const start = today.createEl("button", { cls: "sfc-btn sfc-primary", text: "开始复习" });
     start.onclick = () => this.startTodaySession();
 
-    const custom = this.panel(root, "自建列表", [{ label: "新建卡列表", onClick: () => void this.openNewCardList() }]);
-    for (const list of lists) {
-      const due = cardListQueue(list, this.plugin.store.allCards, { day: dayOfInstant(Date.now()), now: Date.now() }).length;
-      const row = custom.createDiv({ cls: "sfc-row", attr: { "data-list-id": list.id } });
-      const main = row.createDiv({ cls: "sfc-row-main" });
-      main.createSpan({ cls: "sfc-row-title", text: list.name });
-      main.createSpan({
-        cls: "sfc-muted sfc-small",
-        text: `${list.cardIds.length} 张${list.practice ? "  练习模式" : ""}${due ? `  ${due} 张可复习` : ""}`,
-      });
-      const actions = row.createDiv({ cls: "sfc-row-actions" });
-      const play = actions.createEl("button", { cls: "sfc-btn sfc-small sfc-primary", text: "开始复习" });
-      play.onclick = () => this.startCardListSession(list);
-      const edit = actions.createEl("button", { cls: "sfc-btn sfc-small", text: "编辑" });
-      edit.onclick = () => this.openCardListEditor(list.id);
-      const menu = actions.createEl("button", { cls: "sfc-btn sfc-small sfc-row-menu", text: "...", attr: { "aria-label": "更多操作" } });
-      menu.onclick = () => this.openCardListMenu(menu, list);
+    const custom = this.panel(root, "自建列表", [
+      { label: "新建卡列表", onClick: () => void this.openNewCardList() },
+    ]);
+    const homeFilter = custom.createDiv({ cls: "sfc-filter-row" });
+    const search = homeFilter.createEl("input", {
+      cls: "sfc-input sfc-list-search",
+      attr: { type: "search", placeholder: "搜索卡列表名称" },
+    });
+    search.value = this.listHomeQuery;
+    search.oninput = () => {
+      this.listHomeQuery = search.value;
+      renderCards();
+    };
+    const sortSelect = homeFilter.createEl("select", { cls: "dropdown", attr: { "aria-label": "列表排序" } });
+    const homeSorts: ["recent" | "name" | "count", string][] = [["recent", "最近使用"], ["name", "按名称"], ["count", "按卡片数"]];
+    for (const [value, text] of homeSorts) {
+      const option = sortSelect.createEl("option", { text, value });
+      if (this.listHomeSort === value) option.selected = true;
     }
+    sortSelect.onchange = () => {
+      this.listHomeSort = sortSelect.value as "recent" | "name" | "count";
+      renderCards();
+    };
+    const grid = custom.createDiv({ cls: "sfc-list-grid" });
+    const renderCards = (): void => {
+      grid.empty();
+      const query = this.listHomeQuery.trim().toLowerCase();
+      const rows = lists
+        .filter((list) => !query || list.name.toLowerCase().includes(query))
+        .sort((a, b) => {
+          const pinned = Number(!!b.pinned) - Number(!!a.pinned);
+          if (pinned) return pinned;
+          if (this.listHomeSort === "name") return a.name.localeCompare(b.name);
+          if (this.listHomeSort === "count") return b.cardIds.length - a.cardIds.length;
+          return (b.updatedAt || "").localeCompare(a.updatedAt || "");
+        });
+      if (!rows.length) {
+        grid.createDiv({ cls: "sfc-muted", text: query ? "没有匹配的卡列表。" : "还没有自建列表。新建一个后，按牌组、标签、状态挑卡。" });
+        return;
+      }
+      for (const list of rows) this.renderListCard(grid, list, day);
+    };
+    renderCards();
     if (!lists.length) {
-      custom.createDiv({ cls: "sfc-muted", text: "还没有自建列表。点右上角新建，或到卡片库选中卡片后加入。" });
+      custom.createDiv({
+        cls: "sfc-muted sfc-small",
+        text: "列表可以按任意组合挑选卡片，并单独复习；卡片状态、到期与顺序都在列表详情里。",
+      });
     }
+  }
+
+  private renderListCard(parent: HTMLElement, list: CardList, day: string): void {
+    const cards = this.listCards(list);
+    const counts = statusCounts(cards, day);
+    const due = cardListQueue(list, this.plugin.store.allCards, { day, now: Date.now() }).length;
+    const card = parent.createDiv({ cls: "sfc-list-card" });
+    card.onclick = () => this.openCardListDetail(list.id);
+    const head = card.createDiv({ cls: "sfc-list-card-head" });
+    const title = head.createDiv({ cls: "sfc-list-card-title", text: list.name });
+    title.ondblclick = (event) => {
+      event.stopPropagation();
+      void (async () => {
+        const name = await promptText(this.app, { title: "重命名卡列表", value: list.name, multiline: false });
+        if (name === null || !name.trim()) return;
+        this.plugin.store.updateCardList(list.id, { name }, day);
+        this.plugin.store.flush();
+        this.render();
+      })();
+    };
+    const tools = head.createDiv({ cls: "sfc-list-card-tools" });
+    const pin = tools.createEl("button", {
+      cls: "sfc-btn sfc-small sfc-pin" + (list.pinned ? " is-active" : ""),
+      text: list.pinned ? "已置顶" : "置顶",
+      attr: { type: "button", "aria-label": list.pinned ? "取消置顶" : "置顶" },
+    });
+    pin.onclick = (event) => {
+      event.stopPropagation();
+      this.plugin.store.updateCardList(list.id, { pinned: !list.pinned }, day);
+      this.plugin.store.flush();
+      this.render();
+    };
+    const menu = tools.createEl("button", { cls: "sfc-btn sfc-small sfc-row-menu", text: "...", attr: { "aria-label": "更多操作" } });
+    menu.onclick = (event) => {
+      event.stopPropagation();
+      this.openCardListMenu(menu, list);
+    };
+
+    const meta = card.createDiv({ cls: "sfc-muted sfc-small sfc-list-card-meta" });
+    meta.createSpan({ text: cards.length + " 张 · " + due + " 张可复习" });
+    if (list.practice) meta.createSpan({ cls: "sfc-chip", text: "练习模式" });
+    if (list.scope === "due") meta.createSpan({ cls: "sfc-chip", text: "只取到期" });
+
+    const bar = card.createDiv({ cls: "sfc-list-bar" });
+    const segments: [CardStatusKey, string][] = [
+      ["new", "is-new"], ["learning", "is-learning"], ["relearning", "is-learning"],
+      ["review", "is-review"], ["suspended", "is-suspended"], ["orphaned", "is-orphaned"],
+    ];
+    for (const [key, tone] of segments) {
+      if (!counts[key]) continue;
+      const seg = bar.createDiv({ cls: "sfc-list-bar-seg " + tone });
+      seg.style.width = (counts[key] / Math.max(1, cards.length)) * 100 + "%";
+      seg.setAttribute("title", STATUS_LABEL[key] + " " + counts[key]);
+    }
+    if (!cards.length) bar.createDiv({ cls: "sfc-list-bar-seg is-empty" });
+
+    const summary = card.createDiv({ cls: "sfc-muted sfc-small sfc-row-meta" });
+    this.statusSummary(summary, counts);
+
+    const actions = card.createDiv({ cls: "sfc-list-card-actions" });
+    const play = actions.createEl("button", { cls: "sfc-btn sfc-small sfc-primary", text: due ? "继续复习 " + due : "开始复习" });
+    play.onclick = (event) => {
+      event.stopPropagation();
+      this.startCardListSession(list);
+    };
+    const add = actions.createEl("button", { cls: "sfc-btn sfc-small", text: "添加卡片" });
+    add.onclick = (event) => {
+      event.stopPropagation();
+      this.openAddToListPicker(list);
+    };
+    const view = actions.createEl("button", { cls: "sfc-btn sfc-small", text: "查看" });
+    view.onclick = (event) => {
+      event.stopPropagation();
+      this.openCardListDetail(list.id);
+    };
+  }
+
+  private listCards(list: CardList): Card[] {
+    return list.cardIds.map((id) => this.plugin.store.card(id)).filter((card): card is Card => !!card);
+  }
+
+  private statusSummary(parent: HTMLElement, counts: Record<CardStatusKey, number>): void {
+    const order: CardStatusKey[] = ["new", "learning", "relearning", "review", "suspended", "orphaned"];
+    for (const key of order) {
+      if (!counts[key]) continue;
+      const tone = key === "relearning" ? "learning" : key;
+      parent.createSpan({ cls: "sfc-status-pill is-" + tone, text: STATUS_LABEL[key] + " " + counts[key] });
+    }
+  }
+
+  private openCardListDetail(id: string): void {
+    this.listDetailId = id;
+    this.listFilter = "all";
+    this.listQuery = "";
+    this.listSort = "list";
+    this.listSelected.clear();
+    this.render();
+  }
+
+  private openAddToListPicker(list: CardList): void {
+    new CardPickerModal(this.app, this.plugin, {
+      title: "添加到「" + list.name + "」",
+      exclude: new Set(list.cardIds),
+      onPick: (ids) => {
+        this.plugin.store.addCardsToCardList(list.id, ids, dayOfInstant(Date.now()));
+        this.plugin.store.flush();
+        this.render();
+      },
+    }).open();
+  }
+
+  private openCardPreview(card: Card): void {
+    new CardPreviewModal(this.app, this.plugin, card.id, (id) => {
+      this.listDetailId = null;
+      this.studySingle(id);
+    }).open();
+  }
+
+  private renderCardListDetail(root: HTMLElement, list: CardList): void {
+    const day = dayOfInstant(Date.now());
+    const cards = this.listCards(list);
+    const counts = statusCounts(cards, day);
+    const due = cardListQueue(list, this.plugin.store.allCards, { day, now: Date.now() }).length;
+    const head = this.panel(root, list.name, [
+      { label: "返回列表", onClick: () => { this.listDetailId = null; this.render(); } },
+      { label: "开始复习", onClick: () => this.startCardListSession(list) },
+      { label: "添加卡片", onClick: () => this.openAddToListPicker(list) },
+      { label: "编辑", onClick: () => this.openCardListEditor(list.id) },
+    ]);
+    const toolbar = head.createDiv({ cls: "sfc-list-toolbar" });
+    const meta = toolbar.createDiv({ cls: "sfc-muted sfc-small sfc-row-meta" });
+    meta.createSpan({ text: cards.length + " 张 · " + due + " 张可复习" + (list.practice ? " · 练习模式" : "") });
+    this.statusSummary(meta, counts);
+    if (!cards.length) {
+      toolbar.createDiv({ cls: "sfc-muted", text: "这个列表还是空的。用「添加卡片」按牌组、标签或状态挑一些进来。" });
+      return;
+    }
+
+    const controls = toolbar.createDiv({ cls: "sfc-filter-row" });
+    const filterButtons = new Map<CardStatusKey | "all", HTMLButtonElement>();
+    const applyActive = (): void => {
+      for (const [key, button] of filterButtons) button.toggleClass("is-active", this.listFilter === key);
+    };
+    let renderBody = (): void => {};
+    const showAll: (CardStatusKey | "all")[] = ["all", ...STATUS_KEYS.filter((key) => counts[key] > 0)];
+    for (const key of showAll) {
+      const button = controls.createEl("button", {
+        cls: "sfc-btn sfc-small" + (this.listFilter === key ? " is-active" : ""),
+        text: key === "all" ? "全部 " + cards.length : STATUS_LABEL[key] + " " + counts[key],
+      });
+      filterButtons.set(key, button);
+      button.onclick = () => {
+        this.listFilter = key;
+        applyActive();
+        renderBody();
+      };
+    }
+    const search = controls.createEl("input", {
+      cls: "sfc-input sfc-filter-search",
+      attr: { type: "text", placeholder: "搜索题目、答案、牌组或标签" },
+    });
+    search.value = this.listQuery;
+    search.oninput = () => {
+      this.listQuery = search.value;
+      renderBody();
+    };
+    const sort = controls.createEl("select", { cls: "dropdown", attr: { "aria-label": "排序" } });
+    const sortOptions: [CardSort, string][] = [
+      ["list", "手动顺序"],
+      ["due", "按到期"],
+      ["deck", "按牌组"],
+      ["title", "按题目"],
+    ];
+    for (const [value, text] of sortOptions) {
+      const option = sort.createEl("option", { text, value });
+      if (this.listSort === value) option.selected = true;
+    }
+    sort.onchange = () => {
+      this.listSort = sort.value as CardSort;
+      renderBody();
+    };
+
+    const draggable = (): boolean => this.listSort === "list" && !this.listQuery && this.listFilter === "all";
+    if (this.listUndo && this.listUndo.listId === list.id) {
+      const undo = toolbar.createEl("button", { cls: "sfc-btn sfc-small", text: "撤销排序" });
+      undo.onclick = () => {
+        const snapshot = this.listUndo;
+        if (!snapshot) return;
+        this.plugin.store.updateCardList(list.id, { cardIds: snapshot.ids }, day);
+        this.plugin.store.flush();
+        this.listUndo = null;
+        this.render();
+      };
+    }
+    const hint = toolbar.createDiv({ cls: "sfc-muted sfc-small sfc-drag-hint" });
+    const bulk = toolbar.createDiv({ cls: "sfc-bulkbar" });
+
+    const currentIds = (): string[] => {
+      const fresh = this.plugin.store.cardLists.find((entry) => entry.id === list.id);
+      return fresh ? [...fresh.cardIds] : [...list.cardIds];
+    };
+    const commitOrder = (next: string[]): void => {
+      const fresh = this.plugin.store.cardLists.find((entry) => entry.id === list.id);
+      if (!fresh) return;
+      this.listUndo = { listId: list.id, ids: [...fresh.cardIds] };
+      if (fresh.order !== "manual") {
+        this.plugin.store.updateCardList(list.id, { order: "manual" }, day);
+        this.plugin.notify("已切换为手动顺序，复习将按你拖的顺序进行。", 4000);
+      }
+      this.plugin.store.updateCardList(list.id, { cardIds: next }, day);
+      this.plugin.store.flush();
+      const top = window.scrollY;
+      this.render();
+      window.scrollTo(0, top);
+    };
+    const visibleIds = (): string[] => {
+      const fresh = this.listCards(list);
+      return sortCards(filterCards(fresh, { status: this.listFilter, query: this.listQuery }, day), this.listSort, day).map((card) => card.id);
+    };
+
+    const updateBulk = (): void => {
+      bulk.empty();
+      bulk.toggleClass("is-empty", this.listSelected.size === 0);
+      if (!this.listSelected.size) return;
+      bulk.createSpan({ cls: "sfc-bulk-count", text: "已选 " + this.listSelected.size + " 张" });
+      const remove = bulk.createEl("button", { cls: "sfc-btn sfc-small sfc-warn", text: "移出所选" });
+      remove.onclick = () => {
+        this.plugin.store.removeCardsFromCardList(list.id, [...this.listSelected], day);
+        this.plugin.store.flush();
+        this.listSelected.clear();
+        this.render();
+      };
+      const top = bulk.createEl("button", { cls: "sfc-btn sfc-small", text: "置顶" });
+      top.onclick = () => this.moveSelected(list, "top");
+      const bottom = bulk.createEl("button", { cls: "sfc-btn sfc-small", text: "移到底部" });
+      bottom.onclick = () => this.moveSelected(list, "bottom");
+      const clear = bulk.createEl("button", { cls: "sfc-btn sfc-small", text: "清空选择" });
+      clear.onclick = () => {
+        this.listSelected.clear();
+        this.render();
+      };
+    };
+
+    const selectAll = controls.createEl("button", { cls: "sfc-btn sfc-small", text: "全选筛选结果" });
+    selectAll.onclick = () => {
+      for (const id of visibleIds()) this.listSelected.add(id);
+      updateBulk();
+      renderBody();
+    };
+
+    const body = root.createDiv({ cls: "sfc-list" });
+    renderBody = (): void => {
+      body.empty();
+      const visible = sortCards(
+        filterCards(this.listCards(list), { status: this.listFilter, query: this.listQuery }, day),
+        this.listSort,
+        day,
+      );
+      hint.setText(
+        draggable()
+          ? "拖动左侧把手排序；Alt+↑/↓ 可移动当前行。拖过之后会切换为手动顺序。"
+          : "当前有筛选或非手动排序，把手已隐藏；切回「手动顺序」并清空筛选即可拖拽。",
+      );
+      if (!visible.length) {
+        body.createDiv({ cls: "sfc-muted", text: "这个筛选下没有卡片。" });
+        updateBulk();
+        return;
+      }
+      visible.forEach((card, index) => {
+        const status = cardStatus(card, day);
+        const row = body.createDiv({
+          cls: "sfc-row sfc-row-clickable",
+          attr: { "data-sort-id": card.id },
+        });
+        if (draggable()) {
+          const handle = row.createEl("button", { cls: "sfc-drag-handle", attr: { type: "button", "aria-label": "拖动排序" } });
+          setIcon(handle, "grip-vertical");
+        }
+        row.createSpan({ cls: "sfc-order", text: String(index + 1) });
+        const check = row.createEl("input", { cls: "sfc-row-check", attr: { type: "checkbox", "aria-label": "选中这张卡" } });
+        check.checked = this.listSelected.has(card.id);
+        check.onclick = (event) => event.stopPropagation();
+        check.onchange = () => {
+          if (check.checked) this.listSelected.add(card.id);
+          else this.listSelected.delete(card.id);
+          updateBulk();
+        };
+        const main = row.createDiv({ cls: "sfc-row-main" });
+        const line = main.createDiv({ cls: "sfc-row-line" });
+        line.createSpan({ cls: "sfc-status-pill is-" + status.tone, text: status.label });
+        line.createSpan({ cls: "sfc-chip", text: KIND_LABEL[card.questionKind ?? card.content?.kind ?? "recall"] });
+        line.createSpan({ cls: "sfc-row-title", text: card.preview || card.content?.promptInline || card.id });
+        const cardMeta = main.createDiv({ cls: "sfc-muted sfc-small sfc-row-meta" });
+        cardMeta.createSpan({ text: card.deck });
+        for (const tag of (card.tags ?? []).slice(0, 3)) cardMeta.createSpan({ cls: "sfc-tag", text: "#" + tag });
+        cardMeta.createSpan({ text: status.due });
+        const actions = row.createDiv({ cls: "sfc-row-actions" });
+        const remove = actions.createEl("button", { cls: "sfc-btn sfc-small", text: "移出" });
+        remove.onclick = (event) => {
+          event.stopPropagation();
+          this.plugin.store.removeCardsFromCardList(list.id, [card.id], day);
+          this.plugin.store.flush();
+          this.listSelected.delete(card.id);
+          this.render();
+        };
+        row.onclick = () => this.openCardPreview(card);
+      });
+      updateBulk();
+    };
+
+    makeSortable(body, {
+      rowSelector: ".sfc-row[data-sort-id]",
+      handleSelector: ".sfc-drag-handle",
+      enabled: draggable,
+      onReorder: (id, to) => {
+        const order = currentIds();
+        const from = order.indexOf(id);
+        if (from < 0) return;
+        const next = [...order];
+        const [moved] = next.splice(from, 1);
+        if (moved === undefined) return;
+        next.splice(Math.max(0, Math.min(next.length, to)), 0, moved);
+        commitOrder(next);
+      },
+    });
+
+    renderBody();
+    hint.setText(
+      draggable()
+        ? "拖动左侧把手排序；Alt+↑/↓ 可移动当前行。拖过之后会切换为手动顺序。"
+        : "当前有筛选或非手动排序，把手已隐藏；切回「手动顺序」并清空筛选即可拖拽。",
+    );
+    head.createDiv({
+      cls: "sfc-muted sfc-small",
+      text: "点击卡片看题目与答案；「移出」只影响这个列表。勾选后可批量移出、置顶或移到底部。",
+    });
+  }
+
+  private moveSelected(list: CardList, where: "top" | "bottom"): void {
+    const fresh = this.plugin.store.cardLists.find((entry) => entry.id === list.id);
+    if (!fresh) return;
+    const ids = [...fresh.cardIds];
+    const selected = ids.filter((id) => this.listSelected.has(id));
+    if (!selected.length) return;
+    const rest = ids.filter((id) => !this.listSelected.has(id));
+    const next = where === "top" ? [...selected, ...rest] : [...rest, ...selected];
+    this.plugin.store.updateCardList(list.id, { order: "manual", cardIds: next }, dayOfInstant(Date.now()));
+    this.plugin.store.flush();
+    this.listSelected.clear();
+    this.render();
   }
 
   private openCardListMenu(anchor: HTMLElement, list: CardList): void {
     const entries: { label: string; onClick: () => void }[] = [
+      { label: "查看卡片", onClick: () => this.openCardListDetail(list.id) },
       { label: "开始复习", onClick: () => this.startCardListSession(list) },
       { label: "编辑", onClick: () => this.openCardListEditor(list.id) },
+      {
+        label: list.pinned ? "取消置顶" : "置顶",
+        onClick: () => {
+          this.plugin.store.updateCardList(list.id, { pinned: !list.pinned }, dayOfInstant(Date.now()));
+          this.plugin.store.flush();
+          this.render();
+        },
+      },
+      {
+        label: "复制卡列表",
+        onClick: () => {
+          const day = dayOfInstant(Date.now());
+          const copy = this.plugin.store.createCardList(list.name + " 副本", day);
+          if (list.cardIds.length) this.plugin.store.addCardsToCardList(copy.id, list.cardIds, day);
+          this.plugin.store.updateCardList(copy.id, { order: "manual", scope: list.scope, practice: list.practice }, day);
+          this.plugin.store.flush();
+          this.render();
+        },
+      },
+      {
+        label: "清理失效卡",
+        onClick: () => {
+          const fresh = this.plugin.store.cardLists.find((entry) => entry.id === list.id);
+          if (!fresh) return;
+          const known = new Set(this.plugin.store.allCards.map((card) => card.id));
+          const result = pruneList(fresh, known);
+          if (!result.removed.length) {
+            this.plugin.notify("这个列表没有失效卡。");
+            return;
+          }
+          this.plugin.store.updateCardList(list.id, { cardIds: result.list.cardIds }, dayOfInstant(Date.now()));
+          this.plugin.store.flush();
+          this.plugin.notify("已清理 " + result.removed.length + " 张失效卡。", 4000);
+          this.render();
+        },
+      },
       {
         label: list.practice ? "关闭练习模式" : "开启练习模式",
         onClick: () => {
@@ -4572,7 +5442,7 @@ export class StudyView extends ItemView {
           void (async () => {
             if (
               !(await confirmAction(this.app, {
-                title: `删除卡列表「${list.name}」？`,
+                title: "删除卡列表「" + list.name + "」？",
                 message: "卡片本身不会被删除。",
                 cta: "删除",
                 warning: true,
@@ -4587,6 +5457,7 @@ export class StudyView extends ItemView {
         },
       },
     ];
+
     const menu = new Menu();
     for (const entry of entries) menu.addItem((item) => item.setTitle(entry.label).onClick(entry.onClick));
     const rect = anchor.getBoundingClientRect();

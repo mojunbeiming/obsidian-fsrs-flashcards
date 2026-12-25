@@ -6,12 +6,33 @@ import esbuild from "esbuild";
 await esbuild.build({
   entryPoints: [
     "src/clock.ts",
+    // Calendar arithmetic: spans, 42-cell grids and labels. Moved down from the
+    // todo plugin so a shared calendar surface can use one implementation.
+    "src/calendar.ts",
     "src/interval.ts",
     "src/heat.ts",
+    "src/game.ts",
+    "src/achievementMetrics.ts",
+    "src/domain.ts",
+    "src/bkt.ts",
+    "src/chart.ts",
+    "src/domains.ts",
     "src/checkin.ts",
+    // v0.10: diagnosis. The knowledge tree, the per-node measurement, the reason
+    // vocabulary and the period report are all pure; only the file and the view
+    // stay in the plugin.
+    "src/skills.ts",
+    "src/mastery.ts",
+    "src/reasons.ts",
+    "src/diagnose.ts",
+    "src/period.ts",
     "src/fsrs.ts",
     "src/queue.ts",
     "src/stats.ts",
+    // Study plans and the progress views: core-only dependencies, so they
+    // share the same .build output as the rest and need no Obsidian stub.
+    "src/plan.ts",
+    "src/progress.ts",
     "src/persist.ts",
     // Mobile: a synchronous FsShim over Obsidian mobile's async vault adapter.
     "src/vaultFs.ts",
@@ -42,6 +63,13 @@ await esbuild.build({
     "src/ai/aiAdapters/gemini.ts",
     "src/ai/aiAdapters/anthropic.ts",
     "src/ai/aiAdapters/index.ts",
+    // v0.3.0: the speech adapter. One body in, one audio body out; the host owns
+    // the socket, the sibling plugin only ever sees bytes.
+    "src/ai/aiAdapters/tts.ts",
+    // v0.3.0: speech text shaping. Flattening, splitting and cache naming are
+    // pure, and all three are things a bug would hide behind "the voice sounds
+    // wrong" instead of an error.
+    "src/speech.ts",
     "src/ai/aiConversationStore.ts",
     // v0.7: the agent workbench. Workspaces carry the sandbox and the four
     // permission tiers; the audit module owns write hashes and batch undo; the

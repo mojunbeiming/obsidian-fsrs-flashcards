@@ -1,48 +1,30 @@
 /** Modals for card lists and the today queue. Obsidian-bound by design. */
-import { App, Modal, Setting } from "obsidian";
+import { App, Modal, Setting, setIcon } from "obsidian";
 import type SfcFlashcards from "./main";
 import { addToToday, applyQueueEdits, normalizeEdits, removeFromToday, resetToday, setTodayOrder } from "./queueEdits";
 import { dayOfInstant } from "../sdk/src/clock";
 import { confirmAction } from "../sdk/src/uiDialogs";
 import { KIND_LABEL } from "./studio";
 import type { Card, CardList, QueueEdits } from "../sdk/src/types";
+import { cardStatus, deckOptions, filterCards, STATUS_KEYS, STATUS_LABEL, tagOptions, type CardStatusKey } from "./cardQuery";
+import { makeSortable } from "./sortable";
 
-/** Native row drag for modal lists; reorders by index and leaves focus alone. */
-function enableRowDrag(container: HTMLElement, onReorder: (from: number, to: number) => void): void {
-  let from: number | null = null;
-  const rows = Array.from(container.querySelectorAll<HTMLElement>("[data-row-index]"));
-  for (const row of rows) {
-    row.draggable = true;
-    row.ondragstart = (event) => {
-      from = Number(row.dataset.rowIndex);
-      row.addClass("sfc-row-dragging");
-      event.dataTransfer?.setData("text/plain", "row");
-    };
-    row.ondragend = () => {
-      row.removeClass("sfc-row-dragging");
-      from = null;
-    };
-    row.ondragover = (event) => {
-      event.preventDefault();
-      row.addClass("sfc-row-drop");
-    };
-    row.ondragleave = () => row.removeClass("sfc-row-drop");
-    row.ondrop = (event) => {
-      event.preventDefault();
-      row.removeClass("sfc-row-drop");
-      const to = Number(row.dataset.rowIndex);
-      if (from !== null && Number.isInteger(to) && to !== from) onReorder(from, to);
-      from = null;
-    };
-  }
-}
 function cardTitle(card: Card): string {
   return card.preview || card.content?.promptInline || card.id;
 }
 
-/** Pick zero or more cards, with a quick filter. */
+/** Pick cards by deck, tag and status, with a search and a bulk select. */
 export class CardPickerModal extends Modal {
   private chosen = new Set<string>();
+  private deck = "";
+  private tag = "";
+  private status: CardStatusKey | "all" = "all";
+  private query = "";
+  private readonly day = dayOfInstant(Date.now());
+  private listEl: HTMLElement | null = null;
+  private countEl: HTMLElement | null = null;
+  private confirmEl: HTMLButtonElement | null = null;
+
   constructor(
     app: App,
     private plugin: SfcFlashcards,
@@ -54,40 +36,130 @@ export class CardPickerModal extends Modal {
   onOpen(): void {
     const { contentEl } = this;
     contentEl.empty();
+    contentEl.addClass("sfc-card-picker");
     contentEl.createEl("h4", { text: this.options.title });
-    const search = contentEl.createEl("input", { cls: "sfc-input", attr: { type: "text", placeholder: "搜索卡片" } });
-    const list = contentEl.createDiv({ cls: "sfc-list sfc-picker-list" });
-    const render = (): void => {
-      const query = search.value.trim().toLowerCase();
-      list.empty();
-      const cards = this.plugin.store.allCards
-        .filter((card) => !this.options.exclude?.has(card.id))
-        .filter((card) => !query || cardTitle(card).toLowerCase().includes(query) || card.id.includes(query))
-        .slice(0, 200);
-      for (const card of cards) {
-        const row = list.createDiv({ cls: "sfc-row" });
-        const main = row.createDiv({ cls: "sfc-row-main" });
-        const check = main.createEl("input", { attr: { type: "checkbox" } });
-        check.checked = this.chosen.has(card.id);
-        check.onchange = () => {
-          if (check.checked) this.chosen.add(card.id);
-          else this.chosen.delete(card.id);
-        };
-        main.createSpan({ cls: "sfc-chip", text: KIND_LABEL[card.questionKind ?? card.content?.kind ?? "recall"] });
-        main.createSpan({ cls: "sfc-row-title", text: cardTitle(card) });
-      }
-      if (!cards.length) list.createDiv({ cls: "sfc-muted", text: "没有匹配的卡片。" });
+
+    const pool = this.plugin.store.allCards;
+    const filters = contentEl.createDiv({ cls: "sfc-picker-filters" });
+    const deckSelect = filters.createEl("select", { cls: "dropdown", attr: { "aria-label": "按牌组筛选" } });
+    deckSelect.createEl("option", { text: "全部牌组", value: "" });
+    for (const deck of deckOptions(pool)) deckSelect.createEl("option", { text: deck, value: deck });
+    deckSelect.onchange = () => {
+      this.deck = deckSelect.value;
+      this.renderList();
     };
-    search.oninput = render;
-    render();
+
+    const tagSelect = filters.createEl("select", { cls: "dropdown", attr: { "aria-label": "按标签筛选" } });
+    tagSelect.createEl("option", { text: "全部标签", value: "" });
+    for (const tag of tagOptions(pool)) tagSelect.createEl("option", { text: "#" + tag, value: tag });
+    tagSelect.onchange = () => {
+      this.tag = tagSelect.value;
+      this.renderList();
+    };
+
+    const statusSelect = filters.createEl("select", { cls: "dropdown", attr: { "aria-label": "按状态筛选" } });
+    statusSelect.createEl("option", { text: "全部状态", value: "all" });
+    for (const key of STATUS_KEYS) statusSelect.createEl("option", { text: STATUS_LABEL[key], value: key });
+    statusSelect.onchange = () => {
+      this.status = statusSelect.value as CardStatusKey | "all";
+      this.renderList();
+    };
+
+    const search = contentEl.createEl("input", {
+      cls: "sfc-input",
+      attr: { type: "text", placeholder: "搜索题目、答案、牌组、标签或 id" },
+    });
+    search.oninput = () => {
+      this.query = search.value;
+      this.renderList();
+    };
+
+    const bulk = contentEl.createDiv({ cls: "sfc-actions sfc-picker-bulk" });
+    const selectAll = bulk.createEl("button", { cls: "sfc-btn sfc-small", text: "全选当前筛选" });
+    selectAll.onclick = () => {
+      for (const card of this.filtered().slice(0, 5000)) this.chosen.add(card.id);
+      this.renderList();
+    };
+    const clear = bulk.createEl("button", { cls: "sfc-btn sfc-small", text: "清空选择" });
+    clear.onclick = () => {
+      this.chosen.clear();
+      this.renderList();
+    };
+    this.countEl = bulk.createSpan({ cls: "sfc-muted sfc-small sfc-picker-count" });
+
+    this.listEl = contentEl.createDiv({ cls: "sfc-list sfc-picker-list" });
+
     const actions = contentEl.createDiv({ cls: "sfc-actions" });
-    const confirm = actions.createEl("button", { cls: "sfc-btn sfc-primary", text: "加入" });
-    confirm.onclick = () => {
+    this.confirmEl = actions.createEl("button", { cls: "sfc-btn sfc-primary", text: "加入" });
+    this.confirmEl.onclick = () => {
       this.options.onPick([...this.chosen]);
       this.close();
     };
     const cancel = actions.createEl("button", { cls: "sfc-btn", text: "取消" });
     cancel.onclick = () => this.close();
+    this.renderList();
+  }
+
+  private filtered(): Card[] {
+    return filterCards(
+      this.plugin.store.allCards,
+      {
+        deck: this.deck || undefined,
+        tag: this.tag || undefined,
+        status: this.status,
+        query: this.query,
+        exclude: this.options.exclude,
+      },
+      this.day,
+    );
+  }
+
+  private renderList(): void {
+    const list = this.listEl;
+    if (!list) return;
+    const matches = this.filtered();
+    list.empty();
+    const shown = matches.slice(0, 300);
+    for (const card of shown) {
+      const status = cardStatus(card, this.day);
+      const row = list.createDiv({ cls: "sfc-row sfc-row-clickable" });
+      const check = row.createEl("input", { attr: { type: "checkbox" } });
+      check.checked = this.chosen.has(card.id);
+      check.onclick = (event) => event.stopPropagation();
+      check.onchange = () => {
+        if (check.checked) this.chosen.add(card.id);
+        else this.chosen.delete(card.id);
+        this.updateCount(matches.length);
+      };
+      const main = row.createDiv({ cls: "sfc-row-main" });
+      const titleLine = main.createDiv({ cls: "sfc-row-line" });
+      titleLine.createSpan({ cls: "sfc-chip", text: KIND_LABEL[card.questionKind ?? card.content?.kind ?? "recall"] });
+      titleLine.createSpan({ cls: "sfc-row-title", text: card.preview || card.content?.promptInline || card.id });
+      const meta = main.createDiv({ cls: "sfc-muted sfc-small sfc-row-meta" });
+      meta.createSpan({ text: card.deck });
+      for (const tag of (card.tags ?? []).slice(0, 3)) meta.createSpan({ cls: "sfc-tag", text: "#" + tag });
+      meta.createSpan({ cls: "sfc-status-pill is-" + status.tone, text: status.label });
+      meta.createSpan({ text: status.due });
+      row.onclick = () => {
+        if (this.chosen.has(card.id)) this.chosen.delete(card.id);
+        else this.chosen.add(card.id);
+        check.checked = this.chosen.has(card.id);
+        this.updateCount(matches.length);
+      };
+    }
+    if (!matches.length) list.createDiv({ cls: "sfc-muted", text: "没有匹配的卡片。换一个牌组、标签或状态试试。" });
+    else if (matches.length > shown.length) {
+      list.createDiv({ cls: "sfc-muted sfc-small", text: "还有 " + (matches.length - shown.length) + " 张未显示；可以先用筛选缩小范围。" });
+    }
+    this.updateCount(matches.length);
+  }
+
+  private updateCount(matches: number): void {
+    if (this.countEl) this.countEl.setText("已选 " + this.chosen.size + " 张 · 筛选结果 " + matches + " 张");
+    if (this.confirmEl) {
+      this.confirmEl.setText(this.chosen.size ? "加入 " + this.chosen.size + " 张" : "加入");
+      this.confirmEl.disabled = this.chosen.size === 0;
+    }
   }
 
   onClose(): void {
@@ -228,9 +300,19 @@ export class CardListEditorModal extends Modal {
     const body = contentEl.createDiv({ cls: "sfc-list sfc-picker-list" });
     list.cardIds.forEach((id, index) => {
       const card = this.plugin.store.card(id);
-      const row = body.createDiv({ cls: "sfc-row", attr: { "data-list-card-id": id, "data-row-index": String(index) } });
+      const row = body.createDiv({ cls: "sfc-row", attr: { "data-sort-id": id, "data-row-index": String(index) } });
+      const handle = row.createEl("button", { cls: "sfc-drag-handle", attr: { type: "button", "aria-label": "拖动排序" } });
+      setIcon(handle, "grip-vertical");
       const main = row.createDiv({ cls: "sfc-row-main" });
-      main.createSpan({ cls: "sfc-row-title", text: card ? cardTitle(card) : `${id}（已失效）` });
+      main.createSpan({ cls: "sfc-row-title", text: card ? cardTitle(card) : id + "（已失效）" });
+      if (card) {
+        const day = dayOfInstant(Date.now());
+        const status = cardStatus(card, day);
+        const meta = main.createDiv({ cls: "sfc-muted sfc-small sfc-row-meta" });
+        meta.createSpan({ text: card.deck });
+        meta.createSpan({ cls: "sfc-status-pill is-" + status.tone, text: status.label });
+        meta.createSpan({ text: status.due });
+      }
       const rowActions = row.createDiv({ cls: "sfc-row-actions" });
       const up = rowActions.createEl("button", { cls: "sfc-btn sfc-small", text: "上移" });
       up.disabled = index === 0;
@@ -255,11 +337,21 @@ export class CardListEditorModal extends Modal {
       };
     });
     if (!list.cardIds.length) body.createDiv({ cls: "sfc-muted", text: "还没有卡片。用「添加卡片」从卡片库选择。" });
-    enableRowDrag(body, (from, to) => {
-      this.plugin.store.moveCardInList(list.id, from, to, dayOfInstant(Date.now()));
-      this.plugin.store.flush();
-      this.render();
-      this.onChange();
+    makeSortable(body, {
+      rowSelector: ".sfc-row[data-sort-id]",
+      handleSelector: ".sfc-drag-handle",
+      onReorder: (id, to) => {
+        const current = this.plugin.store.cardLists.find((entry) => entry.id === list.id);
+        if (!current) return;
+        const from = current.cardIds.indexOf(id);
+        if (from < 0) return;
+        const day = dayOfInstant(Date.now());
+        if (current.order !== "manual") this.plugin.store.updateCardList(list.id, { order: "manual" }, day);
+        this.plugin.store.moveCardInList(list.id, from, to, day);
+        this.plugin.store.flush();
+        this.render();
+        this.onChange();
+      },
     });
   }
 
@@ -298,13 +390,15 @@ export class TodayListEditorModal extends Modal {
     contentEl.createEl("h4", { text: "编辑今日列表" });
     contentEl.createDiv({
       cls: "sfc-muted sfc-small",
-      text: "拖动顺序尚未开放；这里可以移除、上移、下移和添加。移除只影响今天。",
+      text: "拖动左侧把手排序，或用上移/下移微调；移除只影响今天。",
     });
     const list = contentEl.createDiv({ cls: "sfc-list sfc-picker-list" });
     ids.forEach((id, index) => {
       const card = this.plugin.store.card(id);
       if (!card) return;
-      const row = list.createDiv({ cls: "sfc-row", attr: { "data-row-index": String(index) } });
+      const row = list.createDiv({ cls: "sfc-row", attr: { "data-sort-id": id, "data-row-index": String(index) } });
+      const handle = row.createEl("button", { cls: "sfc-drag-handle", attr: { type: "button", "aria-label": "拖动排序" } });
+      setIcon(handle, "grip-vertical");
       const main = row.createDiv({ cls: "sfc-row-main" });
       main.createSpan({ cls: "sfc-row-title", text: cardTitle(card) });
       const actions = row.createDiv({ cls: "sfc-row-actions" });
@@ -325,12 +419,18 @@ export class TodayListEditorModal extends Modal {
       const remove = actions.createEl("button", { cls: "sfc-btn sfc-small", text: "移除" });
       remove.onclick = () => this.save(removeFromToday(edits, id));
     });
-    enableRowDrag(list, (from, to) => {
-      const next = [...ids];
-      const [moved] = next.splice(from, 1);
-      if (moved === undefined) return;
-      next.splice(to, 0, moved);
-      this.save(setTodayOrder(edits, next));
+    makeSortable(list, {
+      rowSelector: ".sfc-row[data-sort-id]",
+      handleSelector: ".sfc-drag-handle",
+      onReorder: (id, to) => {
+        const next = [...ids];
+        const from = next.indexOf(id);
+        if (from < 0) return;
+        const [moved] = next.splice(from, 1);
+        if (moved === undefined) return;
+        next.splice(Math.max(0, Math.min(next.length, to)), 0, moved);
+        this.save(setTodayOrder(edits, next));
+      },
     });
     const actions = contentEl.createDiv({ cls: "sfc-actions" });
     const add = actions.createEl("button", { cls: "sfc-btn sfc-primary", text: "添加卡片" });

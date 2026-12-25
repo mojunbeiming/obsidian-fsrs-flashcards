@@ -1,19 +1,21 @@
 /**
- * The plugin's remaining AI settings.
+ * The plugin's AI settings.
  *
- * The provider, endpoint, model and key moved to the AI Host; what is left
- * here is what the extractor should produce and what the user's model can read.
- * The test that matters now is the *absence* of the credential fields: if one
- * comes back, it comes back as a plaintext key in `data.json`, which is exactly
- * the leak the host migration removed.
+ * These used to live in the AI Host and this test asserted their *absence*:
+ * a plaintext key in `data.json` was the leak the host migration removed. The
+ * phone page reversed that requirement -- a key has to be pasteable into this
+ * plugin, because the assistant is useless if it needs a second install first --
+ * so the key is owned here again, deliberately, and the test now pins the two
+ * things that still have to hold: the key defaults to empty (never a baked-in
+ * credential), and a merge keeps every one of these fields trimmed and typed.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { DEFAULT_SETTINGS, mergeSettings } from "../.build/settings.js";
 
-/** Connection settings that must no longer exist in this plugin. */
-const MOVED_TO_HOST = [
+/** Connection settings the plugin owns again, because the phone page uses them. */
+const PLUGIN_CONNECTION_KEYS = [
   "aiProvider",
   "aiStoredFor",
   "aiBaseUrl",
@@ -25,13 +27,16 @@ const MOVED_TO_HOST = [
   "aiTimeoutMs",
 ];
 
-/** What the extractor itself still owns. */
+/** What the extractor owns on top of them. */
 const PLUGIN_AI_KEYS = ["aiSupportsImages", "aiMaxImages", "aiKinds", "aiAutoKind", "aiDeck", "aiMaxCards"];
 
-test("every connection setting moved to the host, including the key", () => {
-  for (const key of MOVED_TO_HOST) {
-    assert.equal(Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key), false, `${key} 不应再存在`);
+test("the connection settings are declared, and the key starts empty", () => {
+  for (const key of PLUGIN_CONNECTION_KEYS) {
+    assert.ok(Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key), `${key} 没有声明`);
   }
+  assert.equal(DEFAULT_SETTINGS.aiApiKey, "", "默认不能自带密钥");
+  assert.equal(DEFAULT_SETTINGS.aiBaseUrl, "", "默认不能用写死的地址");
+  assert.ok(DEFAULT_SETTINGS.aiTimeoutMs >= 5000);
 });
 
 test("the extractor's own keys are all declared and defaulted", () => {
@@ -43,12 +48,17 @@ test("the extractor's own keys are all declared and defaulted", () => {
   assert.equal(DEFAULT_SETTINGS.aiKinds.includes("custom"), false, "custom 不进抽取器");
 });
 
-test("a merge keeps the extractor's preferences and ignores connection keys", () => {
-  const merged = mergeSettings({ aiMaxCards: 5, aiDeck: "英语", aiProvider: "deepseek", aiApiKey: "sk-secret" });
+test("a merge keeps both the extractor's preferences and the connection settings", () => {
+  const merged = mergeSettings({
+    aiMaxCards: 5,
+    aiDeck: "英语",
+    aiProvider: " deepseek ",
+    aiApiKey: "  sk-secret  ",
+  });
   assert.equal(merged.aiMaxCards, 5);
   assert.equal(merged.aiDeck, "英语");
-  assert.equal("aiApiKey" in merged, false, "旧文件里的明文 key 不能重新进入设置类型");
-  assert.equal("aiProvider" in merged, false);
+  assert.equal(merged.aiProvider, "deepseek", "服务商要去掉首尾空白");
+  assert.equal(merged.aiApiKey, "sk-secret", "粘贴时带的空白不能进密钥");
 });
 
 test("the image flag defaults to off, so the panel explains instead of failing", () => {
